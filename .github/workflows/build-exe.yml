@@ -1,0 +1,32 @@
+name: Build Windows exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.8"
+
+      - name: Installation des dependances
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Construction de l'executable avec PyInstaller
+        run: >
+          python -m PyInstaller --noconfirm --onefile --windowed --name "GestionArcantis"
+          --icon "assets\icon.ico" --add-data "assets;assets"
+          --collect-data sv_ttk --collect-data reportlab app.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GestionArcantis-exe
+          path: dist/GestionArcantis.exe

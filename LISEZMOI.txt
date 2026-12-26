@@ -1,0 +1,284 @@
+===========================================================
+ GESTION ARCANTIS - Guide d'utilisation (reception)
+===========================================================
+
+Note : "GestionArcantis.exe" est une version 32 bits (x86), qui
+fonctionne aussi bien sur un Windows 32 bits que 64 bits. C'est
+le choix le plus compatible, notamment sur un PC Windows 7
+plus ancien.
+
+QU'EST-CE QUE C'EST ?
+----------------------
+Un programme qui tourne directement sur l'ordinateur de la
+reception (pas besoin d'internet, pas besoin d'installer quoi
+que ce soit d'autre) et qui remplace les classeurs Excel pour :
+  - le suivi des courts sejours (reservations, encaissements,
+    taxe de sejour, commissions par canal)
+  - le suivi des longs sejours (conventions, loyers, paiements
+    mensuels)
+  - l'etat des 42 logements (libre / occupe / hors service...)
+  - les recapitulatifs journaliers et mensuels
+  - la facturation client (facture PDF au format francais,
+    a imprimer ou a envoyer par email)
+  - l'attestation d'hebergement pour les longs sejours (document
+    pret a imprimer, a signer et tamponner par le directeur)
+  - un cahier de liaison partage entre receptionnistes, pour se
+    transmettre les consignes et nouveautes d'un service a l'autre
+  - le registre des voyageurs et la declaration de taxe de sejour,
+    prets a imprimer ou a transmettre
+  - une grille tarifaire saisonniere qui suggere automatiquement
+    le prix/nuit selon la periode
+  - un journal d'activite (qui a fait quoi) et des utilisateurs
+    facultatifs (nom + code PIN)
+  - une sauvegarde automatique quotidienne de la base, en plus de
+    la sauvegarde manuelle
+  - l'export d'un rapport (PDF et/ou classeur Excel) a tout moment,
+    avec choix du contenu et de la periode
+
+Toutes les donnees sont stockees dans un seul fichier a cote du
+programme : "arcantis.db". C'est ce fichier qui contient toute
+la base (reservations, chambres, conventions...). Il ne faut
+jamais le supprimer, et il est conseille d'en faire une copie
+de temps en temps (voir "Sauvegarde" plus bas).
+
+
+INSTALLATION
+------------
+1. Copier ENSEMBLE les deux fichiers "GestionArcantis.exe" ET
+   "arcantis.db" dans le MEME dossier sur l'ordinateur de la
+   reception (par exemple "C:\Arcantis\"). Le fichier
+   "arcantis.db" contient deja toutes les donnees reelles de la
+   residence (les 42 logements, l'etat de chaque chambre, les
+   29 reservations courts sejours et les 22 conventions longs
+   sejours deja enregistrees au moment de la livraison) : il
+   n'y a donc RIEN a reimporter, le programme est utilisable
+   immediatement.
+2. Double-cliquer sur "GestionArcantis.exe". Aucune installation
+   n'est necessaire.
+
+Important : les deux fichiers doivent toujours rester cote a
+cote. Si "arcantis.db" est deplace ou renomme sans le fichier
+.exe, le programme repartira avec une base vide et proposera de
+reimporter un classeur Excel (voir "Parametres" > "Import /
+Export" > "Importer un classeur Excel...").
+
+
+UTILISATION AU QUOTIDIEN
+------------------------
+Le programme est organise en onglets en haut de la fenetre :
+
+  - Accueil : vue d'ensemble du jour (taux d'occupation,
+    arrivees/departs du jour, taxe de sejour a percevoir), et tout
+    en haut, le "Cahier de liaison" partage entre receptionnistes
+    (voir "CAHIER DE LIAISON" plus bas).
+
+  - Chambres : liste des 42 logements, couleur selon le statut
+    (libre et propre, libre et sale, occupee, reservee, option,
+    hors service). Double-cliquer une ligne pour modifier le
+    statut, le client ou ajouter un commentaire.
+
+  - Chambres : le bouton "Imprimer la liste de menage..." cree
+    un PDF ne listant que les logements "Libre et sale", avec en
+    rouge les chambres ou un client arrive le jour meme (a
+    nettoyer en priorite) - a donner directement a la femme de
+    menage.
+
+  - Courts sejours : liste des reservations. Bouton "Nouvelle"
+    pour ajouter une reservation (arrivee, depart, chambre,
+    client, canal, prix). Le montant de la taxe de sejour, la
+    commission et le solde restant a encaisser se calculent
+    automatiquement. Si un client telephone/email correspond a
+    un sejour deja enregistre, un message "Client fidele" s'affiche.
+    Bouton "Facture..." : voir "FACTURATION" plus bas. Bouton
+    "Registre de police..." : voir "REGISTRE DE POLICE" plus bas.
+
+  - Longs sejours : liste des conventions (location longue
+    duree). Pour chaque convention, une grille permet de cocher
+    mois par mois les loyers deja payes. Bouton "Attestation
+    d'hebergement..." : voir "ATTESTATION D'HEBERGEMENT" plus bas.
+
+  - Recapitulatifs : recap du jour et recap du mois (nombre de
+    reservations, nuitees, chiffre d'affaires, taxe de sejour),
+    avec un graphique du chiffre d'affaires par mois. Bouton
+    "Declaration taxe de sejour..." : voir plus bas.
+
+  - Parametres : nom de l'etablissement, taux de la taxe de
+    sejour, liste des canaux de reservation et leur commission,
+    coordonnees de facturation, grille tarifaire, utilisateurs,
+    journal d'activite, et les outils d'import / export (voir
+    plus bas pour chacun).
+
+
+SEJOURS "PROPRIETAIRE" (CLIENT DIRECT QUI NE PAIE RIEN)
+--------------------------------------------------------
+Dans "Parametres" > "Canaux de reservation", le canal "Propriete
+-taire (gratuit)" est fait pour les clients envoyes directement
+par le proprietaire, qui ne paient rien a la reception : en le
+choisissant dans une reservation (onglet "Courts sejours"), le
+prix de l'hebergement est automatiquement force a 0 € et aucune
+commission n'est calculee. La taxe de sejour, elle, reste due
+normalement (elle est collectee pour le compte de la commune,
+quel que soit le prix paye). Ces reservations apparaissent en
+violet dans la liste, avec le statut "Propriétaire (gratuit)".
+
+Vous pouvez marquer n'importe quel autre canal de la meme facon
+(case a cocher "Canal propriétaire (gratuit)" dans la fenetre
+d'ajout/modification d'un canal).
+
+
+FACTURATION
+-----------
+Dans "Parametres" > "Facturation", renseignez une seule fois les
+coordonnees de l'etablissement (adresse, SIRET, TVA, telephone,
+email) et le regime de TVA (assujetti ou franchise en base).
+
+Depuis l'onglet "Courts sejours", selectionnez une reservation
+et cliquez sur "Facture..." pour :
+  - l'enregistrer en PDF ;
+  - l'imprimer directement ;
+  - preparer un email (votre logiciel de messagerie habituel
+    s'ouvre avec le destinataire, l'objet et le message deja
+    remplis ; le PDF est cree sur le disque et son dossier
+    s'ouvre automatiquement pour que vous le joigniez vous-meme
+    a l'email avant de l'envoyer - les emails ne permettent pas
+    de joindre un fichier automatiquement sans configuration
+    technique supplementaire).
+
+Chaque facture recoit un numero unique et definitif (ex.
+FAC-2026-0001), toujours le meme si vous la regenerez. Pour une
+reservation utilisant le canal "Propriétaire (gratuit)", le
+bouton "Facture..." produit a la place une "attestation de mise
+a disposition gracieuse" (0 €, ce n'est pas une facture).
+
+
+ATTESTATION D'HEBERGEMENT (LONGS SEJOURS)
+------------------------------------------
+Pour un occupant en long sejour (ex. demande de la CAF, de la
+prefecture, d'une banque ou d'un employeur), l'onglet "Longs
+sejours" propose un bouton "Attestation d'hebergement..." qui
+genere un document mentionnant : le nom de l'occupant, le logement,
+la date d'entree et la situation actuelle (en cours ou terminee).
+
+Ce document est volontairement laisse SANS signature ni cachet
+numerique : il est pret a etre imprime, puis signe et tamponne a
+la main par le directeur / responsable de l'etablissement, comme
+n'importe quelle attestation administrative. Renseignez au
+prealable le nom du directeur et la ville de l'etablissement dans
+"Parametres" > "Facturation", pour qu'ils apparaissent deja remplis
+sur le document.
+
+
+CAHIER DE LIAISON
+-------------------
+Tout en haut de l'onglet "Accueil", une zone "Cahier de liaison"
+permet aux receptionnistes de se laisser des notes entre eux
+(panne, consigne du proprietaire, client particulier, objet
+oublie...), pour que toute l'equipe soit au courant des
+nouveautes en prenant son service.
+
+Pour ajouter une note : indiquer son prenom (facultatif) et le
+texte, puis cliquer sur "Publier". La liste affiche les notes les
+plus recentes en premier. Double-cliquer une note l'affiche en
+entier et permet de la supprimer si besoin (par exemple en cas
+d'erreur de saisie).
+
+
+REGISTRE DE POLICE
+-------------------
+Depuis l'onglet "Courts sejours", le bouton "Registre de
+police..." genere la liste des clients (arrivee, depart, logement,
+nom) sur une periode choisie (toute la base, mois en cours, ou
+plage personnalisee), avec nationalite / date de naissance / n°
+de piece d'identite quand ces informations ont ete renseignees
+dans la reservation (nouveaux champs optionnels du formulaire,
+utiles notamment pour les clients etrangers). A garder pret en
+cas de controle.
+
+
+DECLARATION DE TAXE DE SEJOUR
+-------------------------------
+Dans l'onglet "Recapitulatifs" > "Recap mensuel", le bouton
+"Declaration taxe de sejour..." genere un PDF recapitulant,
+mois par mois pour l'annee choisie, le nombre de nuitees taxables
+et le montant de taxe de sejour du et encaisse. Ce document n'est
+pas le formulaire officiel de la commune : il sert a recopier
+facilement les chiffres dans la declaration demandee par la
+collectivite (en ligne ou papier).
+
+
+GRILLE TARIFAIRE
+-----------------
+Dans "Parametres" > "Grille tarifaire", vous pouvez definir des
+periodes (ex. haute saison) avec un prix par nuit selon le type de
+logement (Studio / 2 pieces). A la creation d'une nouvelle
+reservation dans "Courts sejours", le prix correspondant a la
+date d'arrivee est propose automatiquement dans le champ "Prix de
+la nuitee" - toujours modifiable au cas par cas.
+
+
+UTILISATEURS ET JOURNAL D'ACTIVITE
+------------------------------------
+Dans "Parametres" > "Utilisateurs", vous pouvez creer un compte
+par receptionniste (nom + code PIN a 4 chiffres par exemple).
+C'est facultatif : tant qu'aucun utilisateur n'est cree, le
+programme demarre normalement sans rien demander. Des qu'au moins
+un utilisateur existe, une fenetre d'identification s'affiche au
+demarrage (avec un bouton "Continuer sans identification" pour ne
+pas bloquer l'usage).
+
+Cela permet au "Journal d'activite" (onglet suivant) de savoir qui
+a fait quoi : changement d'etat d'un logement, suppression d'une
+reservation ou d'une convention, modification d'un prix. Le
+journal est consultable en lecture seule, le plus recent en
+premier.
+
+
+SAUVEGARDE
+----------
+Dans l'onglet "Parametres" > "Import / Export", le bouton
+"Enregistrer une copie de sauvegarde..." permet de copier le
+fichier de donnees (arcantis.db) a un autre endroit (une cle
+USB, un autre dossier...). Il est conseille de le faire
+regulierement (par exemple chaque semaine), pour ne jamais
+perdre les donnees meme en cas de panne de l'ordinateur.
+
+En plus de cette sauvegarde manuelle, le programme cree
+automatiquement une copie de la base au premier lancement de
+chaque jour, dans un dossier "Sauvegardes" a cote du programme
+(modifiable dans "Parametres" > "Import / Export"). Les 30 copies
+les plus recentes sont conservees automatiquement.
+
+
+EXPORTER UN RAPPORT (PDF ET/OU EXCEL)
+---------------------------------------
+Menu "Fichier" > "Exporter un rapport..." (ou bouton dans
+"Parametres" > "Import / Export") ouvre une fenetre qui permet de
+choisir, avant de generer le fichier :
+  - le format : rapport PDF (pret a imprimer ou transmettre),
+    classeur Excel (donnees brutes), ou les deux ;
+  - le contenu a inclure : chambres, courts sejours, longs
+    sejours, recapitulatif mensuel (decochez ce qui ne vous
+    interesse pas) ;
+  - la periode des courts sejours : toute la base, le mois en
+    cours, ou une plage de dates personnalisee.
+
+Le rapport PDF porte le nom de l'etablissement sur chaque page,
+et separe le chiffre d'affaires reel des nuitees "propriétaire"
+(gratuites), indiquees a part.
+
+
+EN CAS DE PROBLEME
+-------------------
+- Le programme ne s'ouvre pas du tout : verifier qu'aucun
+  antivirus ne l'a bloque (clic droit sur le fichier > "Proprietes"
+  > "Debloquer" si l'option est presente).
+- Une erreur de calcul semble suspecte : verifier le taux de la
+  taxe de sejour et les commissions des canaux dans l'onglet
+  "Parametres".
+- Un message "Erreur inattendue" apparait : le programme reste
+  utilisable, et le detail technique est enregistre automatiquement
+  dans un fichier "erreur.log" a cote de "GestionArcantis.exe" (utile
+  pour diagnostiquer le probleme si besoin).
+- Pour tout probleme plus serieux, garder une copie du fichier
+  "arcantis.db" avant de tenter quoi que ce soit, et contacter
+  la personne qui a mis en place le programme.

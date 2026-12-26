@@ -1,0 +1,227 @@
+"""Onglet 'Chambres' : état des 42 logements, modifiable en un clic."""
+from datetime import datetime
+import tkinter as tk
+from tkinter import ttk, filedialog
+
+import calculations as calc
+import db
+import pdf_exporter
+import session
+import ui_common as uc
+
+
+class RoomsFrame(ttk.Frame):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._build()
+        self.refresh()
+
+    def _build(self):
+        toolbar = ttk.Frame(self)
+        toolbar.pack(fill="x", padx=10, pady=(10, 4))
+
+        ttk.Label(toolbar, text="Rechercher :").pack(side="left")
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *a: self.refresh())
+        ttk.Entry(toolbar, textvariable=self.search_var, width=20).pack(side="left", padx=(4, 16))
+
+        ttk.Label(toolbar, text="État :").pack(side="left")
+        self.status_filter = tk.StringVar(value="Tous")
+        statuses = ["Tous"] + [r["code"] for r in db.list_room_statuses()]
+        cb = ttk.Combobox(toolbar, values=statuses, textvariable=self.status_filter, width=18, state="readonly")
+        cb.pack(side="left", padx=(4, 16))
+        cb.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+
+        uc.accent_button(toolbar, "Changer l'état...", self._edit_selected).pack(side="right")
+        ttk.Button(toolbar, text="Ajouter un logement...", command=self._add_room).pack(side="right", padx=(0, 8))
+        ttk.Button(toolbar, text="Imprimer la liste de ménage...", command=self._print_housekeeping).pack(
+            side="right", padx=(0, 8))
+
+        columns = ("room", "type", "surface", "status", "occupant", "comment", "updated")
+        headers = ["Logement", "Type", "Surface", "État", "Occupant / client", "Commentaire", "Mis à jour"]
+        self.tree = ttk.Treeview(self, columns=columns, show="headings", selectmode="browse")
+        for c, h in zip(columns, headers):
+            self.tree.heading(c, text=h)
+        self.tree.column("room", width=80, anchor="center")
+        self.tree.column("type", width=60, anchor="center")
+        self.tree.column("surface", width=80, anchor="e")
+        self.tree.column("status", width=120, anchor="center")
+        self.tree.column("occupant", width=220)
+        self.tree.column("comment", width=220)
+        self.tree.column("updated", width=100, anchor="center")
+        self.tree.pack(fill="both", expand=True, padx=10, pady=(0, 4))
+        self.tree.bind("<Double-1>", lambda e: self._edit_selected())
+
+        for st in db.list_room_statuses():
+            self.tree.tag_configure(st["code"], background=self._light(st["color"]))
+        uc.enable_row_hover(self.tree, hover_bg="#DBEAFE")
+
+        self.summary_var = tk.StringVar()
+        ttk.Label(self, textvariable=self.summary_var, font=uc.FONT_BOLD).pack(anchor="w", padx=10, pady=(0, 10))
+
+    @staticmethod
+    def _light(hexcolor):
+        hexcolor = hexcolor.lstrip("#")
+        r, g, b = (int(hexcolor[i:i + 2], 16) for i in (0, 2, 4))
+        r = int(r + (255 - r) * 0.82)
+        g = int(g + (255 - g) * 0.82)
+        b = int(b + (255 - b) * 0.82)
+        return f"#{r:02x}{g:02x}{b:02x}"
+
+    def refresh(self):
+        # Garantit un état toujours à jour avec les réservations, même sans
+        # modification explicite (ex. une arrivée ou un départ du jour qui
+        # survient pendant que le programme reste ouvert).
+        calc.sync_all_rooms_occupancy()
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        search = self.search_var.get().strip().lower()
+        status_f = self.status_filter.get()
+        rooms = db.list_rooms()
+        counts = {}
+        for r in rooms:
+            counts[r["status"]] = counts.get(r["status"], 0) + 1
+            if status_f != "Tous" and r["status"] != status_f:
+                continue
+            hay = " ".join(str(x or "") for x in (r["room_no"], r["occupant"], r["comment"])).lower()
+            if search and search not in hay:
+                continue
+            surf = f"{r['surface_m2']:.1f} m²" if r["surface_m2"] else ""
+            self.tree.insert(
+                "", "end", iid=r["room_no"],
+                values=(r["room_no"], r["type"], surf, r["status"], r["occupant"] or "", r["comment"] or "",
+                        uc.iso_to_display(r["status_updated"])[:10] if r["status_updated"] else ""),
+                tags=(r["status"],),
+            )
+        total = len(rooms)
+        parts = [f"{total} logements"] + [f"{k} : {v}" for k, v in sorted(counts.items())]
+        self.summary_var.set("  ·  ".join(parts))
+
+    def _edit_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            uc.warn("Chambres", "Sélectionnez d'abord un logement dans la liste.")
+            return
+        room_no = sel[0]
+        room = db.get_room(room_no)
+        RoomEditDialog(self, room, on_saved=self.refresh)
+
+    def _add_room(self):
+        RoomEditDialog(self, None, on_saved=self.refresh)
+
+    def _print_housekeeping(self):
+        path = filedialog.asksaveasfilename(
+            title="Enregistrer la liste de ménage", defaultextension=".pdf",
+            initialfile=f"Liste menage {datetime.now().strftime('%Y-%m-%d')}.pdf",
+            filetypes=[("Document PDF", "*.pdf")],
+        )
+        if not path:
+            return
+        try:
+            pdf_exporter.export_housekeeping(path)
+        except Exception as exc:  # noqa: BLE001
+            uc.error("Liste de ménage", f"Échec de l'export :\n{exc}")
+            return
+        uc.info("Export terminé", f"Liste de ménage créée :\n{path}")
+
+
+class RoomEditDialog(tk.Toplevel):
+    def __init__(self, parent, room, on_saved):
+        super().__init__(parent)
+        self.on_saved = on_saved
+        self.room = room
+        self.is_new = room is None
+        self.title("Nouveau logement" if self.is_new else f"Logement {room['room_no']}")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        form = ttk.Frame(self, padding=16)
+        form.pack(fill="both", expand=True)
+
+        self.room_no_var = tk.StringVar(value=room["room_no"] if room else "")
+        self.type_var = tk.StringVar(value=room["type"] if room else "ST")
+        self.surface_var = tk.StringVar(value=str(room["surface_m2"]) if room and room["surface_m2"] else "")
+        self.status_var = tk.StringVar(value=room["status"] if room else "Libre et propre")
+        self.occupant_var = tk.StringVar(value=room["occupant"] if room else "")
+        self.comment_var = tk.StringVar(value=room["comment"] if room else "")
+
+        row = 0
+        ttk.Label(form, text="N° logement").grid(row=row, column=0, sticky="w", pady=4)
+        e = ttk.Entry(form, textvariable=self.room_no_var, width=28)
+        if not self.is_new:
+            e.configure(state="disabled")
+        e.grid(row=row, column=1, sticky="w"); row += 1
+
+        ttk.Label(form, text="Type").grid(row=row, column=0, sticky="w", pady=4)
+        types = [t["code"] for t in db.list_room_types()]
+        ttk.Combobox(form, values=types, textvariable=self.type_var, width=25, state="readonly").grid(row=row, column=1, sticky="w"); row += 1
+
+        ttk.Label(form, text="Surface (m²)").grid(row=row, column=0, sticky="w", pady=4)
+        ttk.Entry(form, textvariable=self.surface_var, width=28).grid(row=row, column=1, sticky="w"); row += 1
+
+        ttk.Label(form, text="État").grid(row=row, column=0, sticky="w", pady=4)
+        statuses = [s["code"] for s in db.list_room_statuses()]
+        ttk.Combobox(form, values=statuses, textvariable=self.status_var, width=25, state="readonly").grid(row=row, column=1, sticky="w"); row += 1
+
+        ttk.Label(form, text="Occupant / client").grid(row=row, column=0, sticky="w", pady=4)
+        ttk.Entry(form, textvariable=self.occupant_var, width=28).grid(row=row, column=1, sticky="w"); row += 1
+
+        ttk.Label(form, text="Commentaire").grid(row=row, column=0, sticky="w", pady=4)
+        ttk.Entry(form, textvariable=self.comment_var, width=28).grid(row=row, column=1, sticky="w"); row += 1
+
+        if room and room["cleaned_at"]:
+            who = room["cleaned_by"] or "—"
+            ttk.Label(
+                form, text=f"Dernier ménage : {who}, le {uc.iso_to_display(room['cleaned_at'])}",
+                foreground=uc.COLOR_TEXT_MUTED,
+            ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 6)); row += 1
+
+        btns = ttk.Frame(form)
+        btns.grid(row=row, column=0, columnspan=2, pady=(12, 0), sticky="e")
+        if not self.is_new:
+            ttk.Button(btns, text="Supprimer", command=self._delete).pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="Annuler", command=self.destroy).pack(side="left", padx=(0, 8))
+        uc.accent_button(btns, "Enregistrer", self._save).pack(side="left")
+
+        uc.center_window(self, parent.winfo_toplevel())
+
+    def _save(self):
+        room_no = self.room_no_var.get().strip()
+        if not room_no:
+            uc.warn("Logement", "Le numéro de logement est obligatoire.")
+            return
+        if self.is_new and db.get_room(room_no) is not None:
+            uc.warn(
+                "Logement",
+                f"Le logement « {room_no} » existe déjà.\n"
+                "Modifiez-le depuis la liste plutôt que d'en créer un nouveau avec le même numéro.",
+            )
+            return
+        try:
+            surf = float(self.surface_var.get().replace(",", ".")) if self.surface_var.get().strip() else None
+        except ValueError:
+            uc.warn("Logement", "Surface invalide.")
+            return
+        owner = self.room["owner"] if self.room else None
+        old_status = self.room["status"] if self.room else None
+        new_status = self.status_var.get()
+        db.upsert_room(room_no, self.type_var.get(), surf, owner)
+        db.update_room_status(room_no, new_status, self.occupant_var.get().strip() or None,
+                               self.comment_var.get().strip() or None)
+        if new_status == "Libre et propre":
+            db.mark_room_cleaned(room_no, session.current_user())
+        if old_status != new_status:
+            db.log_action(
+                session.current_user(), "Chambre : changement d'état",
+                f"{room_no} : {old_status or '—'} → {new_status}",
+            )
+        self.on_saved()
+        self.destroy()
+
+    def _delete(self):
+        if uc.confirm("Supprimer", f"Supprimer le logement {self.room['room_no']} ?\nCeci ne supprime pas son historique de réservations."):
+            db.log_action(session.current_user(), "Chambre : suppression", self.room["room_no"])
+            db.delete_room(self.room["room_no"])
+            self.on_saved()
+            self.destroy()
