@@ -1,5 +1,5 @@
 """Facture client au format français (reportlab), ou — pour un séjour
-« Propriétaire (gratuit) » — une attestation de mise à disposition
+des invités de la direction — une attestation de mise à disposition
 gracieuse, non facturée (voir calculations.short_stay_totals et
 db.channel_is_owner_free).
 
@@ -150,11 +150,13 @@ def _footer(canvas, doc, hotel_name):
 
 def export_invoice(path, short_stay_id):
     """Génère soit une facture (client payant), soit une attestation de
-    mise à disposition gracieuse (canal « Propriétaire (gratuit) »).
+    mise à disposition gracieuse (invités de la direction).
     Retourne (document_no, is_owner_free)."""
     stay = db.get_short_stay(short_stay_id)
     if stay is None:
         raise ValueError("Réservation introuvable.")
+    if stay["cancelled"]:
+        raise ValueError("Cette réservation est annulée : aucune facture ne peut être émise.")
     totals = calc.short_stay_totals(stay)
     hotel = _hotel_info()
     ss = _styles()
@@ -171,7 +173,7 @@ def export_invoice(path, short_stay_id):
         story.append(Spacer(1, 6 * mm))
         story.append(Paragraph(
             "Ce document atteste que le logement désigné ci-dessous a été mis à disposition "
-            "<b>à titre gracieux par le propriétaire</b>, sans contrepartie financière. "
+            "<b>à titre gracieux par la direction</b>, sans contrepartie financière. "
             "Il ne constitue pas une facture.",
             ss["InvNormal"],
         ))

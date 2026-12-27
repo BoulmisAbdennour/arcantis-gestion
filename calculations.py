@@ -1,4 +1,4 @@
-"""Règles de calcul : nuits, taxe de séjour, commissions, récapitulatifs.
+"""Règles de calcul : nuits, taxe de séjour, récapitulatifs.
 
 Toute la logique métier (ce qui dans le classeur Excel était des formules)
 est regroupée ici, pour qu'elle soit la même partout dans le programme.
@@ -44,7 +44,19 @@ def nights_between(arrival, departure):
     return max((dep - a).days, 0)
 
 
-def short_stay_totals(row, tax_rate=None, commission_pct=None, is_owner_free=None):
+def _get(row, key, default=None):
+    try:
+        value = row[key]
+    except (KeyError, IndexError):
+        return default
+    return default if value is None else value
+
+
+def is_cancelled(row):
+    return bool(_get(row, "cancelled", 0))
+
+
+def short_stay_totals(row, tax_rate=None, is_owner_free=None):
     """row: sqlite3.Row ou dict avec les colonnes de short_stays.
     Retourne un dict avec toutes les valeurs calculées (équivalent des
     colonnes grises du classeur Excel)."""
@@ -52,8 +64,6 @@ def short_stay_totals(row, tax_rate=None, commission_pct=None, is_owner_free=Non
         tax_rate = db.tourist_tax_rate()
     if is_owner_free is None:
         is_owner_free = db.channel_is_owner_free(row["channel"]) if row["channel"] else False
-    if commission_pct is None:
-        commission_pct = 0.0 if is_owner_free else (db.channel_commission(row["channel"]) if row["channel"] else 0.0)
 
     nights = nights_between(row["arrival"], row["departure"])
     guests = row["guests"] or 0
@@ -65,13 +75,11 @@ def short_stay_totals(row, tax_rate=None, commission_pct=None, is_owner_free=Non
     except (KeyError, IndexError):
         override = None
 
-    # Un séjour "propriétaire (gratuit)" (client direct du propriétaire qui
-    # ne paie rien) n'est jamais facturé pour l'hébergement, quel que soit le
-    # prix/nuit ou le montant saisis par erreur : le canal porte lui-même
-    # cette règle (voir ChannelsFrame et db.channel_is_owner_free), pour que
-    # la réception n'ait jamais à se souvenir de mettre le prix à 0 à la main.
-    # La taxe de séjour, elle, reste due à la commune comme pour tout séjour.
+    # Un invité de la direction ne paie rien, ni hébergement ni taxe de séjour
+    # (elle ne porte que sur les séjours payants), quel que soit le prix saisi
+    # par erreur : le canal porte lui-même cette règle.
     if is_owner_free:
+        taxable_guests = 0
         accommodation_amount = 0.0
         price_is_average = False
         effective_nightly_price = 0.0
@@ -89,10 +97,14 @@ def short_stay_totals(row, tax_rate=None, commission_pct=None, is_owner_free=Non
         effective_nightly_price = round(accommodation_amount / nights, 2) if nights else (row["nightly_price"] or 0)
 
     tourist_tax_due = round(taxable_guests * nights * tax_rate, 2)
+    is_fixed_total = db.channel_is_fixed_total(row["channel"])
+    if is_fixed_total:
+        # Le montant convenu est tout ce que le client paie : la taxe est
+        # prise dedans, au lieu de s'y ajouter.
+        tourist_tax_due = min(tourist_tax_due, accommodation_amount)
+        accommodation_amount = round(accommodation_amount - tourist_tax_due, 2)
+        effective_nightly_price = round(accommodation_amount / nights, 2) if nights else 0.0
     total_due = round(accommodation_amount + tourist_tax_due, 2)
-
-    commission_amount = round(accommodation_amount * (commission_pct or 0), 2)
-    net_expected_accom = round(accommodation_amount - commission_amount, 2)
 
     accom_collected = 0.0 if is_owner_free else (row["accom_collected"] or 0)
     tax_collected = row["tax_collected"] or 0
@@ -100,7 +112,8 @@ def short_stay_totals(row, tax_rate=None, commission_pct=None, is_owner_free=Non
     balance_due = round(total_due - total_collected, 2)
 
     if is_owner_free:
-        status = "Propriétaire (gratuit)" if balance_due <= 0.009 else "Propriétaire — taxe due"
+        balance_due = 0.0
+        status = "Direction (gratuit)"
     elif balance_due <= 0.009:
         status = "Soldé"
     elif total_collected > 0:
@@ -108,22 +121,62 @@ def short_stay_totals(row, tax_rate=None, commission_pct=None, is_owner_free=Non
     else:
         status = "À encaisser"
 
+    if is_cancelled(row):
+        # Plus rien n'est dû ; seul reste l'éventuel montant conservé
+        # (acompte non remboursé, frais d'annulation versés par la plateforme).
+        accommodation_amount = tourist_tax_due = balance_due = 0.0
+        taxable_guests = 0
+        total_due = total_collected = round(_get(row, "cancel_kept_amount", 0), 2)
+        status = "Annulée"
+
     return {
         "nights": nights,
+        "taxable_nights": taxable_guests * nights,
         "taxable_guests": taxable_guests,
         "is_owner_free": is_owner_free,
+        "is_fixed_total": is_fixed_total,
         "accommodation_amount": accommodation_amount,
         "price_is_average": price_is_average,
         "effective_nightly_price": effective_nightly_price,
         "tourist_tax_due": tourist_tax_due,
         "total_due": total_due,
-        "commission_pct": commission_pct or 0.0,
-        "commission_amount": commission_amount,
-        "net_expected_accom": net_expected_accom,
         "total_collected": total_collected,
         "balance_due": balance_due,
         "status": status,
     }
+
+
+def group_stays_by_day(rows, day):
+    """Range les réservations autour d'un jour donné :
+    - "arrivals", "departures", "present" : ce qui concerne ce jour ;
+    - "upcoming" : arrivées suivantes, la plus proche d'abord ;
+    - "past" : séjours terminés, le plus récent d'abord ;
+    - "cancelled" : annulées, à part."""
+    groups = {k: [] for k in ("arrivals", "departures", "present", "upcoming", "past", "cancelled")}
+    for r in rows:
+        a, dep = parse_date(r["arrival"]), parse_date(r["departure"])
+        if is_cancelled(r):
+            key = "cancelled"
+        elif a and a > day:
+            key = "upcoming"
+        elif a == day:
+            key = "arrivals"
+        elif dep == day:
+            key = "departures"
+        elif a and dep and dep > day:
+            key = "present"
+        else:
+            key = "past"
+        groups[key].append(r)
+
+    def room_order(r):
+        return len(r["room_no"] or ""), r["room_no"] or ""
+    for key in ("arrivals", "departures", "present"):
+        groups[key].sort(key=room_order)
+    groups["upcoming"].sort(key=lambda r: (r["arrival"], room_order(r)))
+    groups["past"].sort(key=lambda r: (r["departure"] or "", r["arrival"] or ""), reverse=True)
+    groups["cancelled"].sort(key=lambda r: r["arrival"] or "", reverse=True)
+    return groups
 
 
 def long_stay_total_monthly(row):
@@ -152,7 +205,7 @@ def daily_recap(ref_date, short_stays=None, long_stays=None):
 
     for r in short_stays:
         a, dep = parse_date(r["arrival"]), parse_date(r["departure"])
-        if not a or not dep:
+        if not a or not dep or is_cancelled(r):
             continue
         totals = short_stay_totals(r)
         if a == ref:
@@ -183,10 +236,13 @@ def monthly_recap(year, month, short_stays=None):
     """Une ligne 'par mois d'arrivée', comme l'onglet Synthèse."""
     if short_stays is None:
         import db as _db
-        short_stays = _db.list_short_stays()
+        short_stays = _db.list_short_stays(include_cancelled=True)
     key = f"{year:04d}-{month:02d}"
     reservations = 0
     nights = 0
+    taxable_nights = 0
+    cancellations = 0
+    cancel_kept = 0.0
     revenue = 0.0
     tax_due = 0.0
     tax_collected = 0.0
@@ -197,8 +253,13 @@ def monthly_recap(year, month, short_stays=None):
         if not a or month_key(a) != key:
             continue
         totals = short_stay_totals(r)
+        if is_cancelled(r):
+            cancellations += 1
+            cancel_kept += totals["total_collected"]
+            continue
         reservations += 1
         nights += totals["nights"]
+        taxable_nights += totals["taxable_nights"]
         revenue += totals["accommodation_amount"]
         tax_due += totals["tourist_tax_due"]
         tax_collected += r["tax_collected"] or 0
@@ -208,6 +269,9 @@ def monthly_recap(year, month, short_stays=None):
         "month": key,
         "reservations": reservations,
         "nights": nights,
+        "taxable_nights": taxable_nights,
+        "cancellations": cancellations,
+        "cancel_kept": round(cancel_kept, 2),
         "revenue": round(revenue, 2),
         "tax_due": round(tax_due, 2),
         "tax_collected": round(tax_collected, 2),
@@ -216,20 +280,20 @@ def monthly_recap(year, month, short_stays=None):
 
 
 def _current_room_occupant(room_no, today, short_stays, long_stays):
-    """Nom de l'occupant si une réservation (courte ou longue) couvre
-    aujourd'hui pour ce logement, sinon None."""
+    """(occupant, date d'arrivée) si une réservation (courte ou longue)
+    couvre aujourd'hui pour ce logement, sinon None."""
     for r in short_stays:
-        if r["room_no"] != room_no:
+        if r["room_no"] != room_no or is_cancelled(r):
             continue
         a, dep = parse_date(r["arrival"]), parse_date(r["departure"])
         if a and dep and a <= today < dep:
-            return r["client"]
+            return r["client"], a
     for r in long_stays:
         if r["room_no"] != room_no or not r["active"]:
             continue
         a = parse_date(r["arrival"])
         if a and a <= today:
-            return r["occupant"]
+            return r["occupant"], a
     return None
 
 
@@ -238,7 +302,7 @@ def _next_room_reservation(room_no, today, short_stays, long_stays):
     sinon None."""
     candidates = []
     for r in short_stays:
-        if r["room_no"] != room_no:
+        if r["room_no"] != room_no or is_cancelled(r):
             continue
         a = parse_date(r["arrival"])
         if a and a > today:
@@ -261,6 +325,10 @@ def sync_room_occupancy(room_no, short_stays=None, long_stays=None):
     et l'état du logement séparément (source unique de vérité) :
 
       - une réservation en cours aujourd'hui   -> "Occupée"
+      - une arrivée aujourd'hui dans un logement pas encore nettoyé
+        (sale, ou quitté ce matin par le client précédent) -> "Libre et
+        sale" tant que le ménage n'est pas fait, puis "Occupée" : sinon
+        le logement le plus urgent manquerait sur la liste de ménage
       - un départ qui vient d'avoir lieu (plus aucune réservation en
         cours alors que l'état était "Occupée") -> "Libre et sale"
         (le ménage reste une action manuelle ensuite, pour repasser à
@@ -283,7 +351,7 @@ def sync_room_occupancy(room_no, short_stays=None, long_stays=None):
     programme reste ouvert (arrivée ou départ du jour)."""
     import db as _db
     room = _db.get_room(room_no)
-    if room is None:
+    if room is None or room["is_staff"]:
         return
     today = date.today()
     if short_stays is None:
@@ -292,26 +360,84 @@ def sync_room_occupancy(room_no, short_stays=None, long_stays=None):
         long_stays = _db.list_long_stays(active_only=True)
 
     current = _current_room_occupant(room_no, today, short_stays, long_stays)
+    def apply(status, occupant):
+        # Ne rien écrire si rien ne change, sinon "Mis à jour" afficherait
+        # toujours la date du jour.
+        if (room["status"], room["occupant"], room["auto_synced"]) != (status, occupant, 1):
+            _db.update_room_status(room_no, status, occupant=occupant, comment=room["comment"], auto_synced=True)
+
     if current:
-        _db.update_room_status(room_no, "Occupée", occupant=current, comment=room["comment"], auto_synced=True)
+        occupant, arrival = current
+        if arrival == today:
+            if room["status"] == "Libre et sale":
+                return
+            left_today = any(
+                r["room_no"] == room_no and not is_cancelled(r) and parse_date(r["departure"]) == today
+                for r in short_stays
+            )
+            cleaned_today = parse_date((room["cleaned_at"] or "")[:10]) == today
+            if (room["status"] == "Occupée" and room["auto_synced"] and room["occupant"] != occupant
+                    and left_today and not cleaned_today):
+                apply("Libre et sale", None)
+                return
+        apply("Occupée", occupant)
         return
 
     if room["status"] == "Occupée" and room["auto_synced"]:
-        _db.update_room_status(room_no, "Libre et sale", occupant=None, comment=room["comment"], auto_synced=True)
+        apply("Libre et sale", None)
         return
 
     if room["status"] in ("Réservée", "Libre et propre"):
         nxt = _next_room_reservation(room_no, today, short_stays, long_stays)
         if nxt:
-            _db.update_room_status(room_no, "Réservée", occupant=nxt, comment=room["comment"], auto_synced=True)
+            apply("Réservée", nxt)
         elif room["status"] == "Réservée" and room["auto_synced"]:
-            _db.update_room_status(room_no, "Libre et propre", occupant=None, comment=room["comment"], auto_synced=True)
+            apply("Libre et propre", None)
+
+
+STAFF_WAKE_HOUR = 6
+
+
+def sync_staff_rooms(now=None):
+    """Une chambre du personnel marquée "Occupée" passe à "Libre et sale" à
+    6 h le lendemain matin, pour que la femme de chambre sache qu'il faut la
+    refaire même si personne n'y pense. Le nom reste affiché."""
+    import db as _db
+    now = now or datetime.now()
+    for room in _db.list_staff_rooms():
+        if room["status"] != "Occupée":
+            continue
+        try:
+            since = datetime.strptime(room["status_updated"], "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            continue
+        end = since.replace(hour=STAFF_WAKE_HOUR, minute=0, second=0)
+        if since >= end:
+            end += timedelta(days=1)
+        if now >= end:
+            _db.update_room_status(room["room_no"], "Libre et sale", occupant=room["occupant"],
+                                   comment=room["comment"], auto_synced=True)
+
+
+def staff_room_text(room):
+    """Situation d'une chambre du personnel, en clair (écran Chambres et liste
+    de ménage)."""
+    who = room["occupant"] or "le personnel"
+    since = fmt_date((room["status_updated"] or "")[:10])
+    if room["status"] == "Occupée":
+        return f"Occupée par {who} (nuit du {since}) — à nettoyer après son départ"
+    if room["status"] == "Libre et sale":
+        return "À nettoyer" + (f" — {room['occupant']} y a dormi" if room["occupant"] else "")
+    if room["status"] == "Libre et propre":
+        return "Libre et propre — rien à faire"
+    return room["status"]
 
 
 def sync_all_rooms_occupancy():
     """Variante groupée de sync_room_occupancy, pour tous les logements
     (utilisée à chaque rafraîchissement d'écran)."""
     import db as _db
+    sync_staff_rooms()
     rooms = _db.list_rooms()
     short_stays = _db.list_short_stays()
     long_stays = _db.list_long_stays(active_only=True)

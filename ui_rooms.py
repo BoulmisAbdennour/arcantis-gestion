@@ -1,7 +1,7 @@
 """Onglet 'Chambres' : état des 42 logements, modifiable en un clic."""
 from datetime import datetime
 import tkinter as tk
-from tkinter import ttk, filedialog
+from tkinter import ttk, simpledialog
 
 import calculations as calc
 import db
@@ -34,8 +34,11 @@ class RoomsFrame(ttk.Frame):
 
         uc.accent_button(toolbar, "Changer l'état...", self._edit_selected).pack(side="right")
         ttk.Button(toolbar, text="Ajouter un logement...", command=self._add_room).pack(side="right", padx=(0, 8))
-        ttk.Button(toolbar, text="Imprimer la liste de ménage...", command=self._print_housekeeping).pack(
+        ttk.Button(toolbar, text="Liste de ménage...", command=self._print_housekeeping).pack(
             side="right", padx=(0, 8))
+
+        self.staff_frame = ttk.Frame(self)
+        self.staff_frame.pack(fill="x", padx=10, pady=(0, 6))
 
         columns = ("room", "type", "surface", "status", "occupant", "comment", "updated")
         headers = ["Logement", "Type", "Surface", "État", "Occupant / client", "Commentaire", "Mis à jour"]
@@ -49,7 +52,7 @@ class RoomsFrame(ttk.Frame):
         self.tree.column("occupant", width=220)
         self.tree.column("comment", width=220)
         self.tree.column("updated", width=100, anchor="center")
-        self.tree.pack(fill="both", expand=True, padx=10, pady=(0, 4))
+        uc.pack_with_scrollbar(self.tree, padx=10, pady=(0, 4))
         self.tree.bind("<Double-1>", lambda e: self._edit_selected())
 
         for st in db.list_room_statuses():
@@ -73,6 +76,7 @@ class RoomsFrame(ttk.Frame):
         # modification explicite (ex. une arrivée ou un départ du jour qui
         # survient pendant que le programme reste ouvert).
         calc.sync_all_rooms_occupancy()
+        self._refresh_staff_rooms()
         for row in self.tree.get_children():
             self.tree.delete(row)
         search = self.search_var.get().strip().lower()
@@ -90,12 +94,60 @@ class RoomsFrame(ttk.Frame):
             self.tree.insert(
                 "", "end", iid=r["room_no"],
                 values=(r["room_no"], r["type"], surf, r["status"], r["occupant"] or "", r["comment"] or "",
-                        uc.iso_to_display(r["status_updated"])[:10] if r["status_updated"] else ""),
+                        uc.iso_to_display((r["status_updated"] or "")[:10])),
                 tags=(r["status"],),
             )
         total = len(rooms)
         parts = [f"{total} logements"] + [f"{k} : {v}" for k, v in sorted(counts.items())]
         self.summary_var.set("  ·  ".join(parts))
+
+    def _refresh_staff_rooms(self):
+        """Bandeau des chambres du personnel, à part des logements loués."""
+        for w in self.staff_frame.winfo_children():
+            w.destroy()
+        for room in db.list_staff_rooms():
+            card = uc.card(self.staff_frame)
+            card.pack(fill="x", pady=(0, 4))
+            tk.Frame(card, bg=db.status_color(room["status"]), width=4).pack(side="left", fill="y")
+            text = tk.Frame(card, bg=uc.COLOR_CARD)
+            text.pack(side="left", padx=10, pady=6)
+            tk.Label(text, text=f"Chambre du personnel {room['room_no']}", bg=uc.COLOR_CARD, fg=uc.COLOR_TEXT,
+                     font=uc.FONT_BOLD).pack(anchor="w")
+            state = calc.staff_room_text(room)
+            if room["comment"]:
+                state += f"  ·  {room['comment']}"
+            tk.Label(text, text=state, bg=uc.COLOR_CARD, fg=uc.COLOR_TEXT_MUTED, font=uc.FONT_NORMAL).pack(anchor="w")
+            no = room["room_no"]
+            for label, command in (
+                ("Modifier...", lambda n=no: RoomEditDialog(self, db.get_room(n), on_saved=self.refresh)),
+                ("Ménage fait", lambda n=no: self._set_staff_room(n, "Libre et propre")),
+                ("À nettoyer", lambda n=no: self._set_staff_room(n, "Libre et sale")),
+                ("Quelqu'un y dort...", self._staff_sleeps_command(no)),
+            ):
+                ttk.Button(card, text=label, command=command).pack(side="right", padx=(0, 8), pady=6)
+
+    def _staff_sleeps_command(self, room_no):
+        def ask():
+            name = simpledialog.askstring(
+                f"Chambre {room_no}", "Qui dort dans la chambre cette nuit ?",
+                initialvalue=session.current_user() or "", parent=self,
+            )
+            if name is not None:
+                self._set_staff_room(room_no, "Occupée", name.strip() or "Personnel")
+        return ask
+
+    def _set_staff_room(self, room_no, status, occupant=None):
+        room = db.get_room(room_no)
+        if status == "Libre et sale":
+            occupant = room["occupant"]
+        db.update_room_status(room_no, status, occupant, room["comment"])
+        if status == "Libre et propre":
+            db.mark_room_cleaned(room_no, session.current_user())
+        db.log_action(
+            session.current_user(), "Chambre du personnel",
+            f"{room_no} : {room['status']} → {status}" + (f" ({occupant})" if occupant else ""),
+        )
+        self.refresh()
 
     def _edit_selected(self):
         sel = self.tree.selection()
@@ -110,19 +162,10 @@ class RoomsFrame(ttk.Frame):
         RoomEditDialog(self, None, on_saved=self.refresh)
 
     def _print_housekeeping(self):
-        path = filedialog.asksaveasfilename(
-            title="Enregistrer la liste de ménage", defaultextension=".pdf",
-            initialfile=f"Liste menage {datetime.now().strftime('%Y-%m-%d')}.pdf",
-            filetypes=[("Document PDF", "*.pdf")],
+        uc.PdfActionDialog(
+            self, "Liste de ménage", pdf_exporter.export_housekeeping,
+            f"Liste menage {datetime.now().strftime('%Y-%m-%d')}.pdf",
         )
-        if not path:
-            return
-        try:
-            pdf_exporter.export_housekeeping(path)
-        except Exception as exc:  # noqa: BLE001
-            uc.error("Liste de ménage", f"Échec de l'export :\n{exc}")
-            return
-        uc.info("Export terminé", f"Liste de ménage créée :\n{path}")
 
 
 class RoomEditDialog(tk.Toplevel):
@@ -170,10 +213,15 @@ class RoomEditDialog(tk.Toplevel):
         ttk.Label(form, text="Commentaire").grid(row=row, column=0, sticky="w", pady=4)
         ttk.Entry(form, textvariable=self.comment_var, width=28).grid(row=row, column=1, sticky="w"); row += 1
 
+        self.staff_var = tk.BooleanVar(value=bool(room and room["is_staff"]))
+        ttk.Checkbutton(
+            form, text="Chambre du personnel (jamais louée, ménage uniquement)", variable=self.staff_var,
+        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=4); row += 1
+
         if room and room["cleaned_at"]:
             who = room["cleaned_by"] or "—"
             ttk.Label(
-                form, text=f"Dernier ménage : {who}, le {uc.iso_to_display(room['cleaned_at'])}",
+                form, text=f"Dernier ménage : {who}, le {uc.iso_to_display(room['cleaned_at'][:10])}",
                 foreground=uc.COLOR_TEXT_MUTED,
             ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 6)); row += 1
 
@@ -203,10 +251,19 @@ class RoomEditDialog(tk.Toplevel):
         except ValueError:
             uc.warn("Logement", "Surface invalide.")
             return
+        is_staff = self.staff_var.get()
+        if is_staff and not (self.room and self.room["is_staff"]) and db.room_has_active_stays(room_no):
+            uc.warn(
+                "Logement",
+                f"Le logement {room_no} a une réservation ou une convention en cours ou à venir : "
+                "il ne peut pas devenir une chambre du personnel.",
+            )
+            return
         owner = self.room["owner"] if self.room else None
         old_status = self.room["status"] if self.room else None
         new_status = self.status_var.get()
         db.upsert_room(room_no, self.type_var.get(), surf, owner)
+        db.set_room_staff(room_no, is_staff)
         db.update_room_status(room_no, new_status, self.occupant_var.get().strip() or None,
                                self.comment_var.get().strip() or None)
         if new_status == "Libre et propre":

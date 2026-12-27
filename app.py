@@ -59,6 +59,7 @@ class App(tk.Tk):
         try:
             first_time = db.init_db()
             db.maybe_auto_backup()
+            db.roll_year_if_needed()
         except Exception as exc:  # noqa: BLE001
             uc.error(
                 "Impossible de démarrer",
@@ -164,8 +165,11 @@ class App(tk.Tk):
     def _offer_first_import(self):
         if uc.confirm(
             "Premier démarrage",
-            "Aucune donnée n'a été trouvée.\n\n"
-            "Voulez-vous importer les données depuis un fichier Excel existant\n"
+            f"Aucune donnée n'a été trouvée dans :\n{db.app_dir()}\n\n"
+            "Si vous utilisiez déjà Arcantis Gestion, répondez Non et fermez le programme : "
+            "GestionArcantis.exe n'est pas dans le même dossier que votre fichier arcantis.db.\n\n"
+            "Sinon : "
+            "voulez-vous importer les données depuis un fichier Excel existant\n"
             "(ex. « ETAT OCCUPATION EPINAY ... .xlsx ») ?",
         ):
             self._import_dialog()

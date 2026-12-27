@@ -1,6 +1,6 @@
 """Cahier de liaison : zone de notes partagées entre réceptionnistes, pour
 signaler à toute l'équipe ce qui a changé pendant un service (panne,
-client particulier, consigne du propriétaire...). Affiché bien en vue
+client particulier, consigne de la direction...). Affiché bien en vue
 sur l'onglet Accueil, puisque c'est le premier écran vu en prenant son
 service."""
 import tkinter as tk
@@ -8,6 +8,7 @@ from tkinter import ttk
 from datetime import datetime
 
 import db
+import session
 import ui_common as uc
 
 
@@ -49,6 +50,9 @@ class HandoverFrame(tk.Frame):
             bg=uc.COLOR_CARD, fg=uc.COLOR_TEXT_MUTED, font=uc.FONT_SMALL,
         ).pack(side="left", padx=(10, 0))
 
+        head_actions = tk.Frame(head, bg=uc.COLOR_CARD)
+        head_actions.pack(side="right")
+
         body = ttk.Frame(self)
         body.pack(fill="both", expand=True, padx=14, pady=(0, 10))
 
@@ -79,6 +83,8 @@ class HandoverFrame(tk.Frame):
         entry.pack(side="left", fill="x", expand=True, padx=(4, 12))
         entry.bind("<Return>", lambda e: self._publish())
         uc.accent_button(form, "Publier", self._publish, kind="coral").pack(side="left")
+        ttk.Button(head_actions, text="Supprimer", command=self._delete_selected).pack(side="right")
+        ttk.Button(head_actions, text="Modifier...", command=self._open_selected).pack(side="right", padx=(0, 8))
 
         self.refresh()
 
@@ -86,7 +92,11 @@ class HandoverFrame(tk.Frame):
         for row in self.tree.get_children():
             self.tree.delete(row)
         for n in db.list_handover_notes(limit=self.max_rows):
-            preview = n["text"] if len(n["text"]) <= 90 else n["text"][:87] + "..."
+            preview = " ".join(n["text"].split())
+            if len(preview) > 90:
+                preview = preview[:87] + "..."
+            if n["edited_at"]:
+                preview += "  (modifiée)"
             self.tree.insert(
                 "", "end", iid=str(n["id"]),
                 values=(_relative(n["created_at"]), n["author"] or "—", preview),
@@ -106,22 +116,40 @@ class HandoverFrame(tk.Frame):
         sel = self.tree.selection()
         return int(sel[0]) if sel else None
 
-    def _open_selected(self):
+    def _selected_note(self):
         id_ = self._selected_id()
-        if id_ is None:
-            return
-        notes = {n["id"]: n for n in db.list_handover_notes(limit=self.max_rows)}
-        note = notes.get(id_)
+        note = next((n for n in db.list_handover_notes(limit=self.max_rows) if n["id"] == id_), None)
         if note is None:
-            return
-        NoteDetailDialog(self, note, on_deleted=self.refresh)
+            uc.warn("Cahier de liaison", "Sélectionnez d'abord une note dans la liste.")
+        return note
+
+    def _open_selected(self):
+        note = self._selected_note()
+        if note is not None:
+            NoteDialog(self, note, on_changed=self.refresh)
+
+    def _delete_selected(self):
+        note = self._selected_note()
+        if note is not None and confirm_and_delete_note(note):
+            self.refresh()
 
 
-class NoteDetailDialog(tk.Toplevel):
-    def __init__(self, parent, note, on_deleted):
+def confirm_and_delete_note(note):
+    if not uc.confirm("Supprimer", f"Supprimer cette note du cahier de liaison ?\n\n{note['text'][:200]}"):
+        return False
+    db.log_action(session.current_user(), "Cahier de liaison : suppression",
+                  f"{note['author'] or 'Anonyme'} : {note['text']}")
+    db.delete_handover_note(note["id"])
+    return True
+
+
+class NoteDialog(tk.Toplevel):
+    """Lire une note en entier, la modifier ou la supprimer."""
+
+    def __init__(self, parent, note, on_changed):
         super().__init__(parent)
         self.note = note
-        self.on_deleted = on_deleted
+        self.on_changed = on_changed
         self.title("Note du cahier de liaison")
         self.resizable(False, False)
         self.transient(parent.winfo_toplevel())
@@ -129,22 +157,42 @@ class NoteDetailDialog(tk.Toplevel):
 
         outer = ttk.Frame(self, padding=18)
         outer.pack(fill="both", expand=True)
+        when = f"Écrite {_relative(note['created_at'])}"
+        if note["edited_at"]:
+            when += f", modifiée {_relative(note['edited_at'])}"
+        ttk.Label(outer, text=when, foreground=uc.COLOR_TEXT_MUTED).pack(anchor="w")
 
-        ttk.Label(
-            outer, text=f"{_relative(note['created_at'])} — {note['author'] or 'Anonyme'}",
-            font=uc.FONT_BOLD,
-        ).pack(anchor="w")
-        ttk.Label(outer, text=note["text"], wraplength=420, justify="left").pack(anchor="w", pady=(10, 16))
+        who = ttk.Frame(outer)
+        who.pack(fill="x", pady=(10, 6))
+        ttk.Label(who, text="Qui :").pack(side="left")
+        self.author_var = tk.StringVar(value=note["author"] or "")
+        ttk.Entry(who, textvariable=self.author_var, width=24).pack(side="left", padx=(6, 0))
+        self.text = tk.Text(outer, width=58, height=8, wrap="word", font=uc.FONT_NORMAL, relief="solid", bd=1,
+                            padx=8, pady=6)
+        self.text.insert("1.0", note["text"])
+        self.text.pack(fill="both", expand=True, pady=(0, 14))
 
         btns = ttk.Frame(outer)
         btns.pack(fill="x")
-        ttk.Button(btns, text="Supprimer cette note", command=self._delete).pack(side="left")
-        ttk.Button(btns, text="Fermer", command=self.destroy).pack(side="right")
-
+        ttk.Button(btns, text="Supprimer", command=self._delete).pack(side="left")
+        ttk.Button(btns, text="Fermer sans enregistrer", command=self.destroy).pack(side="right")
+        uc.accent_button(btns, "Enregistrer", self._save).pack(side="right", padx=(0, 8))
         uc.center_window(self, parent.winfo_toplevel())
 
+    def _save(self):
+        text = self.text.get("1.0", "end").strip()
+        if not text:
+            uc.warn("Cahier de liaison", "La note est vide. Pour l'enlever, utilisez « Supprimer ».")
+            return
+        author = self.author_var.get().strip()
+        if (author, text) != (self.note["author"] or "", self.note["text"]):
+            db.update_handover_note(self.note["id"], author, text)
+            db.log_action(session.current_user(), "Cahier de liaison : modification",
+                          f"Avant : {self.note['author'] or 'Anonyme'} : {self.note['text']}")
+        self.on_changed()
+        self.destroy()
+
     def _delete(self):
-        if uc.confirm("Supprimer", "Supprimer cette note du cahier de liaison ?"):
-            db.delete_handover_note(self.note["id"])
-            self.on_deleted()
+        if confirm_and_delete_note(self.note):
+            self.on_changed()
             self.destroy()

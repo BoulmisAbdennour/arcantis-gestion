@@ -1,8 +1,4 @@
 """Onglet 'Longs séjours' : conventions d'hébergement + encaissements mensuels."""
-import os
-import subprocess
-import sys
-import tempfile
 import tkinter as tk
 from tkinter import filedialog, ttk
 
@@ -181,25 +177,7 @@ class AttestationActionDialog(tk.Toplevel):
         uc.info("Document créé", f"Fichier créé :\n{path}")
 
     def _print(self):
-        fd, path = tempfile.mkstemp(suffix=".pdf", prefix="arcantis_")
-        os.close(fd)
-        try:
-            self._generate(path)
-        except Exception as exc:  # noqa: BLE001
-            uc.error("Impression", f"Échec de la génération :\n{exc}")
-            return
-        try:
-            if sys.platform.startswith("win"):
-                os.startfile(path, "print")  # noqa: S606 - verbe standard Windows
-            elif sys.platform == "darwin":
-                subprocess.run(["lp", path], check=False)
-            else:
-                subprocess.run(["xdg-open", path], check=False)
-        except OSError as exc:
-            uc.error(
-                "Impression",
-                f"Impossible de lancer l'impression automatiquement.\nLe fichier a bien été créé ici :\n{path}\n\n{exc}",
-            )
+        uc.print_pdf("Impression", self._generate)
 
 
 class LongStayDialog(tk.Toplevel):
@@ -264,22 +242,34 @@ class LongStayDialog(tk.Toplevel):
         # ---- grille des encaissements mensuels -----------------------
         ttk.Label(right, text="Encaissements mensuels", font=uc.FONT_BOLD).pack(anchor="w", pady=(0, 8))
         year = int(db.get_setting("year", "2026"))
-        ttk.Label(right, text=f"Année {year}", foreground=uc.COLOR_TEXT_MUTED).pack(anchor="w", pady=(0, 6))
+        year_row = ttk.Frame(right)
+        year_row.pack(anchor="w", pady=(0, 6))
+        ttk.Label(year_row, text="Année", foreground=uc.COLOR_TEXT_MUTED).pack(side="left", padx=(0, 6))
+        self.v_year = tk.StringVar(value=str(year))
+        year_box = ttk.Combobox(year_row, values=[str(y) for y in (year - 1, year, year + 1)],
+                                textvariable=self.v_year, width=6, state="readonly")
+        year_box.pack(side="left")
+        year_box.bind("<<ComboboxSelected>>", lambda e: self._show_year())
         paid = db.list_long_stay_payments(row["id"]) if row else {}
-        self.month_vars = {}
+        # Les trois années sont en mémoire : changer d'année ne perd pas une
+        # saisie non encore enregistrée.
+        self.month_vars = {
+            f"{y}-{m:02d}": tk.StringVar(value=str(paid[f"{y}-{m:02d}"]) if paid.get(f"{y}-{m:02d}") else "")
+            for y in (year - 1, year, year + 1) for m in range(1, 13)
+        }
+        self.saved_months = {key: var.get() for key, var in self.month_vars.items()}
+        self.month_entries = []
         grid = ttk.Frame(right)
         grid.pack(anchor="w")
         for i, name in enumerate(MONTH_NAMES):
-            month_key = f"{year}-{i+1:02d}"
             r, c = divmod(i, 3)
             fr = ttk.Frame(grid)
             fr.grid(row=r, column=c, padx=6, pady=3, sticky="w")
             ttk.Label(fr, text=name, width=6).pack(side="left")
-            var = tk.StringVar(value=str(paid.get(month_key, 0)) if paid.get(month_key) else "")
-            e = ttk.Entry(fr, textvariable=var, width=8)
+            e = ttk.Entry(fr, width=8)
             e.pack(side="left")
-            self.month_vars[month_key] = var
-        self.year = year
+            self.month_entries.append(e)
+        self._show_year()
 
         self.bottom = ttk.Frame(self, padding=(16, 0, 16, 16))
         self.bottom.pack(fill="x")
@@ -289,6 +279,10 @@ class LongStayDialog(tk.Toplevel):
         uc.accent_button(self.bottom, "Enregistrer", self._save).pack(side="right", padx=(0, 8))
 
         uc.center_window(self, parent.winfo_toplevel())
+
+    def _show_year(self):
+        for m, entry in enumerate(self.month_entries, start=1):
+            entry.configure(textvariable=self.month_vars[f"{self.v_year.get()}-{m:02d}"])
 
     def _save(self):
         if not self.v_occupant.get().strip():
@@ -303,7 +297,7 @@ class LongStayDialog(tk.Toplevel):
 
         numeric_checks = [
             (self.v_duration, "Durée (mois)"), (self.v_rent, "Loyer mensuel"), (self.v_charges, "Charges mensuelles"),
-        ] + [(var, f"Encaissement {month}") for month, var in zip(MONTH_NAMES, self.month_vars.values())]
+        ] + [(var, f"Encaissement {MONTH_NAMES[int(key[5:]) - 1]} {key[:4]}") for key, var in self.month_vars.items()]
         for var, label in numeric_checks:
             raw = var.get().strip()
             if raw == "":
@@ -315,10 +309,13 @@ class LongStayDialog(tk.Toplevel):
                 return
 
         room_no = self.v_room.get().strip() or None
+        if room_no and db.is_staff_room(room_no):
+            uc.warn("Convention", f"Le logement {room_no} est réservé au personnel : il ne peut pas être loué.")
+            return
         if room_no and room_no not in self.known_rooms:
             if not uc.confirm(
                 "Logement inconnu",
-                f"Le logement « {room_no} » ne figure pas dans la liste des 42 logements.\n"
+                f"Le logement « {room_no} » ne figure pas dans la liste des logements.\n"
                 "Il s'agit peut-être d'une erreur de saisie.\n\nEnregistrer quand même ?",
             ):
                 return
@@ -341,6 +338,8 @@ class LongStayDialog(tk.Toplevel):
         new_id = db.save_long_stay(data, id_=None if self.is_new else self.row["id"])
         for month_key, var in self.month_vars.items():
             val = var.get().strip()
+            if val == self.saved_months[month_key]:
+                continue
             amount = f(val, 0.0) if val else 0.0
             db.set_long_stay_payment(new_id, month_key, amount)
 

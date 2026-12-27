@@ -7,13 +7,56 @@ import tempfile
 import urllib.parse
 import webbrowser
 import tkinter as tk
-from datetime import date
+from datetime import date, timedelta
 from tkinter import filedialog, ttk
 
 import calculations as calc
 import db
 import session
 import ui_common as uc
+
+
+WEEKDAYS = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"]
+
+CANCEL_REASONS = [
+    "Annulé par le client", "Client non présenté (no-show)", "Annulé par la plateforme",
+    "Annulé par la résidence", "Paiement refusé", "Autre",
+]
+
+
+def confirm_and_delete(row):
+    """Suppression définitive, après confirmation. Retourne True si faite."""
+    invoice = db.get_invoice_for_stay(row["id"])
+    if invoice:
+        uc.warn(
+            "Supprimer",
+            f"La facture {invoice['invoice_no']} a été émise pour cette réservation : elle ne peut plus être "
+            "supprimée, car la numérotation des factures doit rester continue.\n\n"
+            "Si le client n'est pas venu, utilisez « Annuler la réservation... ».",
+        )
+        return False
+    if not uc.confirm(
+        "Supprimer",
+        f"Supprimer définitivement la réservation de {row['client']} ({uc.iso_to_display(row['arrival'])}) ?\n\n"
+        "La suppression sert aux erreurs de saisie. Si le client a annulé, répondez Non et utilisez "
+        "« Annuler la réservation... » pour en garder la trace.",
+    ):
+        return False
+    db.log_action(
+        session.current_user(), "Réservation : suppression",
+        f"{row['client']} — logement {row['room_no'] or '—'}, arrivée {uc.iso_to_display(row['arrival'])}",
+    )
+    db.delete_short_stay(row["id"])
+    if row["room_no"]:
+        calc.sync_room_occupancy(row["room_no"])
+    return True
+
+
+def overlap_text(conflicts):
+    return "\n".join(
+        f"- {c['client']} ({uc.iso_to_display(c['arrival'])} → {uc.iso_to_display(c['departure'])})"
+        for c in conflicts
+    )
 
 
 class ShortStaysFrame(ttk.Frame):
@@ -32,72 +75,189 @@ class ShortStaysFrame(ttk.Frame):
             self.refresh()
 
     def _build(self):
+        # Jour affiché en tête de liste ; None = toujours aujourd'hui, même si
+        # le programme reste ouvert après minuit.
+        self.day = None
+        day_bar = uc.card(self)
+        day_bar.pack(fill="x", padx=10, pady=(10, 0))
+        ttk.Button(day_bar, text="‹ Veille", command=lambda: self._move_day(-1)).pack(side="left", padx=(8, 4), pady=6)
+        self.day_label = tk.Label(day_bar, bg=uc.COLOR_CARD, fg=uc.COLOR_PRIMARY, font=uc.FONT_SECTION, width=30)
+        self.day_label.pack(side="left")
+        ttk.Button(day_bar, text="Lendemain ›", command=lambda: self._move_day(1)).pack(side="left", padx=4)
+        ttk.Button(day_bar, text="Aujourd'hui", command=self._go_today).pack(side="left", padx=(4, 16))
+        self.day_summary = tk.Label(day_bar, bg=uc.COLOR_CARD, fg=uc.COLOR_TEXT, font=uc.FONT_BOLD)
+        self.day_summary.pack(side="left")
+
         toolbar = ttk.Frame(self)
-        toolbar.pack(fill="x", padx=10, pady=(10, 4))
+        toolbar.pack(fill="x", padx=10, pady=(8, 4))
 
         ttk.Label(toolbar, text="Rechercher :").pack(side="left")
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *a: self.refresh())
         ttk.Entry(toolbar, textvariable=self.search_var, width=22).pack(side="left", padx=(4, 16))
 
+        ttk.Label(toolbar, text="Afficher :").pack(side="left")
+        self.view_var = tk.StringVar(value="Toutes")
+        view = ttk.Combobox(toolbar, values=["Toutes", "Ce jour", "À venir", "Passées", "Annulées"], textvariable=self.view_var,
+                            width=10, state="readonly")
+        view.pack(side="left", padx=(4, 0))
+        view.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+
         uc.accent_button(toolbar, "Nouvelle réservation...", self._add, icon="btn_plus").pack(side="right")
-        ttk.Button(toolbar, text="Modifier...", command=self._edit_selected).pack(side="right", padx=(0, 8))
-        ttk.Button(toolbar, text="Supprimer", command=self._delete_selected).pack(side="right", padx=(0, 8))
-        ttk.Button(toolbar, text="Facture...", command=self._invoice_selected).pack(side="right", padx=(0, 8))
         ttk.Button(toolbar, text="Registre de police...", command=self._police_register).pack(side="right", padx=(0, 8))
 
-        columns = ("arrival", "departure", "nights", "room", "client", "channel", "price", "total", "collected", "balance", "status")
-        headers = ["Arrivée", "Départ", "Nuits", "Logt", "Client", "Canal", "Prix/nuit", "Total dû", "Encaissé", "Reste dû", "Statut"]
+        actions = ttk.Frame(self)
+        actions.pack(fill="x", padx=10, pady=(0, 4))
+        ttk.Label(actions, text="Réservation sélectionnée :", foreground=uc.COLOR_TEXT_MUTED).pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="Modifier...", command=self._edit_selected).pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="Facture...", command=self._invoice_selected).pack(side="left", padx=(0, 8))
+        self.cancel_btn = ttk.Button(actions, text="Annuler la réservation...", command=self._toggle_cancel_selected)
+        self.cancel_btn.pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="Supprimer", command=self._delete_selected).pack(side="left")
+
+        columns = ("day", "arrival", "departure", "nights", "room", "client", "channel", "price", "total", "collected", "balance", "status")
+        headers = ["Ce jour", "Arrivée", "Départ", "Nuits", "Logt", "Client", "Canal", "Prix/nuit", "Total dû", "Encaissé", "Reste dû", "Statut"]
         self.tree = ttk.Treeview(self, columns=columns, show="headings", selectmode="browse")
-        widths = [90, 90, 50, 60, 170, 110, 80, 90, 90, 90, 150]
+        widths = [110, 90, 90, 50, 50, 155, 170, 80, 80, 80, 80, 145]
         for c, h, w in zip(columns, headers, widths):
             self.tree.heading(c, text=h)
-            self.tree.column(c, width=w, anchor="center" if c not in ("client", "channel", "status") else "w")
-        self.tree.pack(fill="both", expand=True, padx=10, pady=(0, 4))
-        self.tree.bind("<Double-1>", lambda e: self._edit_selected())
+            self.tree.column(c, width=w, anchor="center" if c not in ("day", "client", "channel", "status") else "w")
+        uc.pack_with_scrollbar(self.tree, padx=10, pady=(0, 4))
+        self.tree.bind("<Double-1>", lambda e: self._edit_selected() if self._selected_id() else None)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._update_cancel_button())
         self.tree.tag_configure("solde", foreground=uc.COLOR_OK)
         self.tree.tag_configure("partiel", foreground=uc.COLOR_WARN)
         self.tree.tag_configure("du", foreground=uc.COLOR_DANGER)
         self.tree.tag_configure("owner", foreground=uc.COLOR_OWNER)
+        self.tree.tag_configure("annulee", foreground="#9CA3AF", font=uc.FONT_STRIKE)
         self.tree.tag_configure("odd", background="#F8FAFC")
+        self.tree.tag_configure("today", background="#FEF9E7")
+        self.tree.tag_configure("group", background=uc.COLOR_BORDER_ACCENT, foreground=uc.COLOR_PRIMARY_DARK,
+                                font=uc.FONT_BOLD)
         uc.enable_row_hover(self.tree)
 
         self.summary_var = tk.StringVar()
         ttk.Label(self, textvariable=self.summary_var, font=uc.FONT_BOLD).pack(anchor="w", padx=10, pady=(0, 10))
 
+    def _move_day(self, delta):
+        day = (self.day or date.today()) + timedelta(days=delta)
+        self.day = None if day == date.today() else day
+        self.refresh()
+        self.tree.yview_moveto(0)
+
+    def _go_today(self):
+        self.day = None
+        self.refresh()
+        self.tree.yview_moveto(0)
+
     def refresh(self):
-        for row in self.tree.get_children():
-            self.tree.delete(row)
+        selected = self.tree.selection()
+        scroll = self.tree.yview()[0]
+        self.tree.delete(*self.tree.get_children())
+        day = self.day or date.today()
+        is_today = day == date.today()
         search = self.search_var.get().strip() or None
-        rows = db.list_short_stays(search=search)
-        n, total_due, total_balance = 0, 0.0, 0.0
-        for idx, r in enumerate(rows):
-            t = calc.short_stay_totals(r)
-            n += 1
-            total_due += t["total_due"]
-            total_balance += t["balance_due"]
-            if t["is_owner_free"]:
-                tag = "owner"
-            elif t["status"] == "Soldé":
-                tag = "solde"
-            else:
-                tag = "partiel" if t["status"] == "Partiellement encaissé" else "du"
-            price_display = uc.euros(t["effective_nightly_price"]) + (" (moy.)" if t["price_is_average"] else "")
-            self.tree.insert(
-                "", "end", iid=str(r["id"]),
-                values=(
-                    uc.iso_to_display(r["arrival"]), uc.iso_to_display(r["departure"]), t["nights"],
-                    r["room_no"] or "", r["client"], r["channel"] or "",
-                    price_display, uc.euros(t["total_due"]), uc.euros(t["total_collected"]),
-                    uc.euros(t["balance_due"]), t["status"],
-                ),
-                tags=(tag, "odd") if idx % 2 else (tag,),
+        view = self.view_var.get()
+
+        groups = calc.group_stays_by_day(db.list_short_stays(search=search, include_cancelled=True), day)
+        self.day_label.configure(
+            text=("Aujourd'hui, " if is_today else "") + f"{WEEKDAYS[day.weekday()].lower() if is_today else WEEKDAYS[day.weekday()]} {calc.fmt_date(day)}")
+        self.day_summary.configure(
+            text=f"{len(groups['arrivals'])} arrivée(s)  ·  {len(groups['departures'])} départ(s)  ·  "
+                 f"{len(groups['present'])} déjà présent(s)" + ("  (recherche en cours)" if search else ""))
+
+        day_rows = [(r, label) for key, label in
+                    (("arrivals", "Arrivée"), ("departures", "Départ"), ("present", "Présent")) for r in groups[key]]
+        sections = [
+            ("Ce jour", "today", ("AUJOURD'HUI" if is_today else "CE JOUR"), day_rows),
+            ("À venir", "upcoming", "À VENIR", [(r, "") for r in groups["upcoming"]]),
+            ("Passées", "past", "PASSÉES", [(r, "") for r in groups["past"]]),
+            ("Annulées", "cancelled", "ANNULÉES", [(r, "") for r in groups["cancelled"]]),
+        ]
+        n, n_cancelled, kept, total_due, total_balance = 0, 0, 0.0, 0.0, 0.0
+        for section_view, key, title, rows in sections:
+            if view not in ("Toutes", section_view) or (not rows and key != "today"):
+                continue
+            self.tree.insert("", "end", iid=f"group-{key}", tags=("group",),
+                             values=(title, f"{len(rows)} séjour(s)") + ("",) * 10)
+            for idx, (r, label) in enumerate(rows):
+                t = calc.short_stay_totals(r)
+                if r["cancelled"]:
+                    n_cancelled += 1
+                    kept += t["total_collected"]
+                    tag = "annulee"
+                else:
+                    n += 1
+                    total_due += t["total_due"]
+                    total_balance += t["balance_due"]
+                    if t["is_owner_free"]:
+                        tag = "owner"
+                    elif t["status"] == "Soldé":
+                        tag = "solde"
+                    else:
+                        tag = "partiel" if t["status"] == "Partiellement encaissé" else "du"
+                self._insert_row(r, t, label, (tag, "today" if key == "today" else "odd" if idx % 2 else "even"))
+
+        parts = []
+        if view != "Annulées":
+            parts += [f"{n} réservation(s)", f"Total dû : {uc.euros(total_due)}",
+                      f"Reste à encaisser : {uc.euros(total_balance)}"]
+        if n_cancelled or view == "Annulées":
+            parts.append(f"{n_cancelled} annulée(s)" + (f" — {uc.euros(kept)} conservés" if kept else ""))
+        self.summary_var.set("  ·  ".join(parts))
+
+        kept_selection = [i for i in selected if self.tree.exists(i)]
+        if kept_selection:
+            self.tree.selection_set(kept_selection)
+        self.tree.yview_moveto(scroll)
+        self._update_cancel_button()
+
+    def _insert_row(self, r, t, label, tags):
+        price = ("≈ " if t["price_is_average"] else "") + uc.euros(t["effective_nightly_price"])
+        self.tree.insert(
+            "", "end", iid=str(r["id"]), tags=tags,
+            values=(
+                label, uc.iso_to_display(r["arrival"]), uc.iso_to_display(r["departure"]), t["nights"],
+                r["room_no"] or "", r["client"], r["channel"] or "",
+                price, uc.euros(t["total_due"]), uc.euros(t["total_collected"]),
+                uc.euros(t["balance_due"]), t["status"],
+            ),
+        )
+
+    def _update_cancel_button(self):
+        id_ = self._selected_id()
+        row = db.get_short_stay(id_) if id_ is not None else None
+        self.cancel_btn.configure(
+            text="Rétablir la réservation" if row and row["cancelled"] else "Annuler la réservation..."
+        )
+
+    def _toggle_cancel_selected(self):
+        id_ = self._selected_id()
+        if id_ is None:
+            uc.warn("Courts séjours", "Sélectionnez d'abord une réservation.")
+            return
+        row = db.get_short_stay(id_)
+        if not row["cancelled"]:
+            CancelDialog(self, row, on_saved=self._notify_changed)
+            return
+        message = f"Rétablir la réservation de {row['client']} ({uc.iso_to_display(row['arrival'])}) ?"
+        conflicts = db.overlapping_short_stays(row["room_no"], row["arrival"], row["departure"], exclude_id=id_)
+        if conflicts:
+            message += (f"\n\nAttention, le logement {row['room_no']} a été réservé entre-temps :\n"
+                        + overlap_text(conflicts))
+        if uc.confirm("Rétablir", message):
+            db.restore_short_stay(id_)
+            db.log_action(
+                session.current_user(), "Réservation : rétablie",
+                f"{row['client']} — logement {row['room_no'] or '—'}, arrivée {uc.iso_to_display(row['arrival'])}",
             )
-        self.summary_var.set(f"{n} réservation(s)  ·  Total dû : {uc.euros(total_due)}  ·  Reste à encaisser : {uc.euros(total_balance)}")
+            if row["room_no"]:
+                calc.sync_room_occupancy(row["room_no"])
+            self._notify_changed()
 
     def _selected_id(self):
-        sel = self.tree.selection()
-        return int(sel[0]) if sel else None
+        sel = self.tree.selection()  # les titres de groupe ne sont pas des réservations
+        return int(sel[0]) if sel and sel[0].isdigit() else None
 
     def _add(self):
         ShortStayDialog(self, None, on_saved=self._notify_changed)
@@ -114,15 +274,7 @@ class ShortStaysFrame(ttk.Frame):
         if id_ is None:
             uc.warn("Courts séjours", "Sélectionnez d'abord une réservation.")
             return
-        row = db.get_short_stay(id_)
-        if uc.confirm("Supprimer", f"Supprimer la réservation de {row['client']} ({uc.iso_to_display(row['arrival'])}) ?"):
-            db.log_action(
-                session.current_user(), "Réservation : suppression",
-                f"{row['client']} — logement {row['room_no'] or '—'}, arrivée {uc.iso_to_display(row['arrival'])}",
-            )
-            db.delete_short_stay(id_)
-            if row["room_no"]:
-                calc.sync_room_occupancy(row["room_no"])
+        if confirm_and_delete(db.get_short_stay(id_)):
             self._notify_changed()
 
     def _invoice_selected(self):
@@ -130,10 +282,112 @@ class ShortStaysFrame(ttk.Frame):
         if id_ is None:
             uc.warn("Facture", "Sélectionnez d'abord une réservation.")
             return
-        InvoiceActionDialog(self, db.get_short_stay(id_))
+        row = db.get_short_stay(id_)
+        if row["cancelled"]:
+            uc.warn("Facture", "Cette réservation est annulée : aucune facture ne peut être émise.")
+            return
+        InvoiceActionDialog(self, row)
 
     def _police_register(self):
         PoliceRegisterDialog(self)
+
+
+class CancelDialog(tk.Toplevel):
+    """Annule une réservation en gardant sa trace : date, motif, et montant
+    éventuellement conservé."""
+
+    def __init__(self, parent, row, on_saved):
+        super().__init__(parent)
+        self.row = row
+        self.on_saved = on_saved
+        self.collected = (row["accom_collected"] or 0) + (row["tax_collected"] or 0)
+        self.title("Annuler la réservation")
+        self.resizable(False, False)
+        self.transient(parent.winfo_toplevel())
+        self.grab_set()
+
+        outer = ttk.Frame(self, padding=18)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text=row["client"], font=uc.FONT_BOLD).pack(anchor="w")
+        ttk.Label(
+            outer,
+            text=f"Logement {row['room_no'] or '—'}  ·  {calc.fmt_date(row['arrival'])} → {calc.fmt_date(row['departure'])}"
+                 f"\nDéjà encaissé : {uc.euros(self.collected)}",
+            foreground=uc.COLOR_TEXT_MUTED, justify="left",
+        ).pack(anchor="w", pady=(4, 12))
+
+        invoice = db.get_invoice_for_stay(row["id"])
+        if invoice:
+            ttk.Label(
+                outer,
+                text=f"La facture {invoice['invoice_no']} a déjà été émise : un avoir est à établir avec votre comptable.",
+                foreground=uc.COLOR_DANGER, wraplength=430, justify="left",
+            ).pack(anchor="w", pady=(0, 12))
+
+        def line(label):
+            fr = ttk.Frame(outer)
+            fr.pack(fill="x", pady=3)
+            ttk.Label(fr, text=label, width=22, anchor="w").pack(side="left")
+            return fr
+
+        fr = line("Date d'annulation")
+        self.date_field = uc.DateField(fr, initial=uc.today_display())
+        self.date_field.pack(side="left")
+
+        self.v_reason = tk.StringVar(value=CANCEL_REASONS[0])
+        ttk.Combobox(line("Motif"), values=CANCEL_REASONS, textvariable=self.v_reason, width=30).pack(side="left")
+
+        # Rien n'est supposé si de l'argent a été encaissé : la réception doit
+        # dire ce qui est gardé et ce qui est remboursé.
+        self.v_kept = tk.StringVar(value="" if self.collected else "0")
+        ttk.Entry(line("Montant conservé (€)"), textvariable=self.v_kept, width=12).pack(side="left")
+        self.refund_label = ttk.Label(outer, foreground=uc.COLOR_TEXT_MUTED, wraplength=430, justify="left")
+        self.refund_label.pack(anchor="w", pady=(4, 0))
+        self.v_kept.trace_add("write", lambda *a: self._show_refund())
+        self._show_refund()
+
+        btns = ttk.Frame(outer)
+        btns.pack(fill="x", pady=(16, 0))
+        ttk.Button(btns, text="Ne rien changer", command=self.destroy).pack(side="right")
+        uc.accent_button(btns, "Confirmer l'annulation", self._save, kind="danger").pack(side="right", padx=(0, 8))
+        uc.center_window(self, parent.winfo_toplevel())
+
+    def _kept(self):
+        try:
+            value = float(self.v_kept.get().strip().replace(",", "."))
+        except ValueError:
+            return None
+        return value if 0 <= value < float("inf") else None
+
+    def _show_refund(self):
+        kept = self._kept()
+        if kept is None:
+            text = "Indiquez le montant que la résidence garde (0 si tout est remboursé)."
+        elif kept < self.collected:
+            text = f"À rembourser au client : {uc.euros(self.collected - kept)}"
+        else:
+            text = "Aucun remboursement à faire."
+        self.refund_label.configure(text=text)
+
+    def _save(self):
+        kept = self._kept()
+        if kept is None:
+            uc.warn("Annulation", "Indiquez le montant conservé (0 si tout est remboursé).")
+            return
+        if not self.date_field.is_valid():
+            uc.warn("Annulation", "Date d'annulation invalide (format JJ/MM/AAAA).")
+            return
+        reason = self.v_reason.get().strip()
+        db.cancel_short_stay(self.row["id"], self.date_field.get_iso(), reason, kept)
+        db.log_action(
+            session.current_user(), "Réservation : annulation",
+            f"{self.row['client']} — logement {self.row['room_no'] or '—'}, "
+            f"arrivée {uc.iso_to_display(self.row['arrival'])} — {reason or 'sans motif'}, conservé {uc.euros(kept)}",
+        )
+        if self.row["room_no"]:
+            calc.sync_room_occupancy(self.row["room_no"])
+        self.on_saved()
+        self.destroy()
 
 
 class PoliceRegisterDialog(tk.Toplevel):
@@ -173,7 +427,8 @@ class PoliceRegisterDialog(tk.Toplevel):
         btns = ttk.Frame(outer)
         btns.pack(fill="x", pady=(10, 0))
         ttk.Button(btns, text="Annuler", command=self.destroy).pack(side="right")
-        uc.accent_button(btns, "Générer...", self._generate).pack(side="right", padx=(0, 8))
+        uc.accent_button(btns, "Enregistrer...", self._generate).pack(side="right", padx=(0, 8))
+        uc.accent_button(btns, "Imprimer", self._print).pack(side="right", padx=(0, 8))
 
         uc.center_window(self, parent.winfo_toplevel())
 
@@ -199,6 +454,15 @@ class PoliceRegisterDialog(tk.Toplevel):
             return False
         return self.date_from.get_iso(), self.date_to.get_iso()
 
+    def _print(self):
+        date_range = self._date_range()
+        if date_range is False:
+            return
+        import pdf_police_register
+        if uc.print_pdf("Registre de police",
+                        lambda path: pdf_police_register.export_police_register(path, *date_range)):
+            self.destroy()
+
     def _generate(self):
         date_range = self._date_range()
         if date_range is False:
@@ -221,7 +485,7 @@ class PoliceRegisterDialog(tk.Toplevel):
 
 class InvoiceActionDialog(tk.Toplevel):
     """Génère la facture (ou l'attestation de mise à disposition gracieuse
-    pour un séjour « Propriétaire (gratuit) ») et propose de l'enregistrer,
+    pour un invité de la direction) et propose de l'enregistrer,
     de l'imprimer, ou de préparer un email avec le PDF prêt à joindre."""
 
     def __init__(self, parent, row):
@@ -250,7 +514,7 @@ class InvoiceActionDialog(tk.Toplevel):
         if is_owner:
             ttk.Label(
                 outer,
-                text="Canal « Propriétaire (gratuit) » : aucune facture n'est émise, seulement\n"
+                text="Invité de la direction : aucune facture n'est émise, seulement\n"
                      "une attestation de mise à disposition gracieuse (0 €).",
                 foreground=uc.COLOR_OWNER, justify="left",
             ).pack(anchor="w", pady=(0, 12))
@@ -295,25 +559,7 @@ class InvoiceActionDialog(tk.Toplevel):
         return path
 
     def _print(self):
-        fd, path = tempfile.mkstemp(suffix=".pdf", prefix="arcantis_")
-        os.close(fd)
-        try:
-            self._generate(path)
-        except Exception as exc:  # noqa: BLE001
-            uc.error("Impression", f"Échec de la génération :\n{exc}")
-            return
-        try:
-            if sys.platform.startswith("win"):
-                os.startfile(path, "print")  # noqa: S606 - verbe standard Windows
-            elif sys.platform == "darwin":
-                subprocess.run(["lp", path], check=False)
-            else:
-                subprocess.run(["xdg-open", path], check=False)
-        except OSError as exc:
-            uc.error(
-                "Impression",
-                f"Impossible de lancer l'impression automatiquement.\nLe fichier a bien été créé ici :\n{path}\n\n{exc}",
-            )
+        uc.print_pdf("Impression", self._generate)
 
     def _email(self):
         fd, path = tempfile.mkstemp(suffix=".pdf", prefix="arcantis_")
@@ -371,6 +617,7 @@ class ShortStayDialog(tk.Toplevel):
         left.pack(side="left", fill="y", padx=(0, 20))
         right = ttk.Frame(outer)
         right.pack(side="left", fill="y")
+        identity = ttk.Frame(right)  # placé sous le calcul, en fin de construction
 
         g = dict(row) if row else {}
         rooms = [r["room_no"] for r in db.list_rooms()]
@@ -403,7 +650,7 @@ class ShortStayDialog(tk.Toplevel):
 
         def text_row(parent, label, widget_factory, wraplength=None):
             fr = ttk.Frame(parent)
-            ttk.Label(fr, text=label, width=20, anchor="w", wraplength=wraplength).pack(side="left")
+            ttk.Label(fr, text=label, width=23, anchor="w", wraplength=wraplength).pack(side="left")
             widget = widget_factory(fr)
             widget.pack(side="left", fill="x", expand=True)
             fr.pack(fill="x", pady=3)
@@ -411,7 +658,7 @@ class ShortStayDialog(tk.Toplevel):
 
         def date_row(parent, label, field):
             fr = ttk.Frame(parent)
-            ttk.Label(fr, text=label, width=20, anchor="w").pack(side="left")
+            ttk.Label(fr, text=label, width=23, anchor="w").pack(side="left")
             fr.pack(fill="x", pady=3)
             field.master_row = fr
             return fr
@@ -419,7 +666,7 @@ class ShortStayDialog(tk.Toplevel):
         text_row(left, "N° réservation", lambda p: ttk.Entry(p, textvariable=self.v_resno, width=24))
 
         bdate_row = ttk.Frame(left)
-        ttk.Label(bdate_row, text="Date de réservation", width=20, anchor="w").pack(side="left")
+        ttk.Label(bdate_row, text="Date de réservation", width=23, anchor="w").pack(side="left")
         self.bdate_field = uc.DateField(bdate_row, initial=self.v_bdate.get())
         self.bdate_field.pack(side="left")
         bdate_row.pack(fill="x", pady=3)
@@ -433,28 +680,28 @@ class ShortStayDialog(tk.Toplevel):
             wraplength=140,
         )
         text_row(
-            left, "Nationalité (registre de police)", lambda p: ttk.Entry(p, textvariable=self.v_nationality, width=24),
+            identity, "Nationalité", lambda p: ttk.Entry(p, textvariable=self.v_nationality, width=24),
             wraplength=140,
         )
-        bdate_c_row = ttk.Frame(left)
-        ttk.Label(bdate_c_row, text="Date de naissance", width=20, anchor="w", wraplength=140).pack(side="left")
+        bdate_c_row = ttk.Frame(identity)
+        ttk.Label(bdate_c_row, text="Date de naissance", width=23, anchor="w", wraplength=140).pack(side="left")
         self.birthdate_field = uc.DateField(bdate_c_row, initial=uc.iso_to_display(g.get("client_birthdate")) if g.get("client_birthdate") else "")
         self.birthdate_field.pack(side="left")
         bdate_c_row.pack(fill="x", pady=3)
         text_row(
-            left, "N° pièce d'identité (registre de police)",
+            identity, "N° pièce d'identité",
             lambda p: ttk.Entry(p, textvariable=self.v_id_number, width=24), wraplength=140,
         )
         text_row(left, "Canal de réservation", lambda p: ttk.Combobox(p, values=channels, textvariable=self.v_channel, width=21, state="readonly"))
 
         arr_row = ttk.Frame(left)
-        ttk.Label(arr_row, text="Date d'arrivée", width=20, anchor="w").pack(side="left")
+        ttk.Label(arr_row, text="Date d'arrivée", width=23, anchor="w").pack(side="left")
         self.arr_field = uc.DateField(arr_row, initial=uc.iso_to_display(g.get("arrival")) if g.get("arrival") else uc.today_display())
         self.arr_field.pack(side="left")
         arr_row.pack(fill="x", pady=3)
 
         dep_row = ttk.Frame(left)
-        ttk.Label(dep_row, text="Date de départ", width=20, anchor="w").pack(side="left")
+        ttk.Label(dep_row, text="Date de départ", width=23, anchor="w").pack(side="left")
         self.dep_field = uc.DateField(dep_row, initial=uc.iso_to_display(g.get("departure")) if g.get("departure") else "")
         self.dep_field.pack(side="left")
         dep_row.pack(fill="x", pady=3)
@@ -463,24 +710,34 @@ class ShortStayDialog(tk.Toplevel):
         text_row(left, "Dont exonérés (mineurs)", lambda p: ttk.Entry(p, textvariable=self.v_exempt, width=24))
         self.price_entry = text_row(left, "Prix de la nuitée (€)", lambda p: ttk.Entry(p, textvariable=self.v_price, width=24))
         text_row(
-            left, "Montant hébergement total (si prix différent par nuit)",
+            left, "OU montant total reçu",
             lambda p: ttk.Entry(p, textvariable=self.v_accom_override, width=24),
             wraplength=140,
         )
         text_row(left, "Observations", lambda p: ttk.Entry(p, textvariable=self.v_notes, width=24))
 
-        ttk.Separator(left, orient="horizontal").pack(fill="x", pady=8)
-        text_row(left, "Mode paiement hébergement", lambda p: ttk.Combobox(p, values=pay_modes, textvariable=self.v_pay_accom, width=21))
-        text_row(left, "Hébergement encaissé (€)", lambda p: ttk.Entry(p, textvariable=self.v_accom_coll, width=24))
-        text_row(left, "Mode paiement taxe", lambda p: ttk.Combobox(p, values=pay_modes, textvariable=self.v_pay_tax, width=21))
-        text_row(left, "Taxe de séjour encaissée (€)", lambda p: ttk.Entry(p, textvariable=self.v_tax_coll, width=24))
+        # Encaissements dans la colonne de droite : la fenêtre reste assez
+        # basse pour que "Enregistrer" soit visible sur un petit écran.
+        ttk.Label(right, text="Encaissements", font=uc.FONT_BOLD).pack(anchor="w", pady=(0, 8))
+        text_row(right, "Mode paiement héberg.", lambda p: ttk.Combobox(p, values=pay_modes, textvariable=self.v_pay_accom, width=21))
+        text_row(right, "Hébergement reçu (€)", lambda p: ttk.Entry(p, textvariable=self.v_accom_coll, width=24))
+        text_row(right, "Mode paiement taxe", lambda p: ttk.Combobox(p, values=pay_modes, textvariable=self.v_pay_tax, width=21))
+        text_row(right, "Taxe de séjour reçue (€)", lambda p: ttk.Entry(p, textvariable=self.v_tax_coll, width=24))
+        ttk.Button(right, text="Tout est réglé", command=self._mark_paid).pack(anchor="e", pady=(4, 0))
+        ttk.Separator(right, orient="horizontal").pack(fill="x", pady=12)
 
         # ---- panneau de calcul (lecture seule) -----------------------
-        right.configure(width=260)
+        if g.get("cancelled"):
+            ttk.Label(
+                right,
+                text=f"Réservation annulée le {uc.iso_to_display(g.get('cancelled_at'))}"
+                     + (f" — {g['cancel_reason']}" if g.get("cancel_reason") else ""),
+                foreground=uc.COLOR_DANGER, font=uc.FONT_BOLD, wraplength=320, justify="left",
+            ).pack(anchor="w", pady=(0, 8))
         ttk.Label(right, text="Calcul automatique", font=uc.FONT_BOLD).pack(anchor="w", pady=(0, 8))
         self.owner_notice = ttk.Label(
-            right, text="Canal « Propriétaire (gratuit) » : hébergement forcé à 0 €, sans commission.",
-            foreground=uc.COLOR_OWNER, font=uc.FONT_SMALL, wraplength=230, justify="left",
+            right, text="",
+            foreground=uc.COLOR_OWNER, font=uc.FONT_SMALL, wraplength=410, justify="left",
         )
         self.repeat_notice = ttk.Label(
             right, text="", foreground=uc.COLOR_PRIMARY, font=uc.FONT_SMALL, wraplength=230, justify="left",
@@ -489,7 +746,6 @@ class ShortStayDialog(tk.Toplevel):
         for key, label in [
             ("nights", "Nuits"), ("accommodation_amount", "Montant hébergement"),
             ("tourist_tax_due", "Taxe de séjour due"), ("total_due", "Total dû"),
-            ("commission_amount", "Commission canal"), ("net_expected_accom", "Net attendu hébergement"),
             ("total_collected", "Total encaissé"), ("balance_due", "Reste à encaisser"),
             ("status", "Statut"),
         ]:
@@ -500,11 +756,15 @@ class ShortStayDialog(tk.Toplevel):
             val.pack(side="left")
             self.calc_labels[key] = val
 
+        ttk.Separator(right, orient="horizontal").pack(fill="x", pady=12)
+        ttk.Label(right, text="Facture et registre de police", font=uc.FONT_BOLD).pack(anchor="w", pady=(0, 4))
+        identity.pack(fill="x")
+
         self.bottom = ttk.Frame(self, padding=(16, 0, 16, 16))
         self.bottom.pack(fill="x")
         if not self.is_new:
             ttk.Button(self.bottom, text="Supprimer", command=self._delete).pack(side="left")
-        ttk.Button(self.bottom, text="Annuler", command=self.destroy).pack(side="right")
+        ttk.Button(self.bottom, text="Fermer sans enregistrer", command=self.destroy).pack(side="right")
         uc.accent_button(self.bottom, "Enregistrer", self._save).pack(side="right", padx=(0, 8))
 
         for var in (self.v_guests, self.v_exempt, self.v_price, self.v_accom_override, self.v_channel, self.v_accom_coll, self.v_tax_coll):
@@ -516,10 +776,11 @@ class ShortStayDialog(tk.Toplevel):
             # Le prix/nuit saisi est ignoré tant qu'un montant hébergement
             # total est renseigné : désactiver le champ évite toute
             # confusion sur celui des deux qui compte réellement. Même chose
-            # si le canal choisi est « Propriétaire (gratuit) » : le prix est
-            # alors toujours ramené à 0, quoi qu'il soit saisi ici.
-            owner_free = db.channel_is_owner_free(self.v_channel.get())
-            disabled = owner_free or bool(self.v_accom_override.get().strip())
+            # si le canal est celui des invités de la direction (rien à payer)
+            # ou d'un montant fixe (seul le montant total compte).
+            channel = self.v_channel.get()
+            disabled = (db.channel_is_owner_free(channel) or db.channel_is_fixed_total(channel)
+                        or bool(self.v_accom_override.get().strip()))
             self.price_entry.configure(state="disabled" if disabled else "normal")
         self.v_accom_override.trace_add("write", _toggle_price_field)
         self.v_channel.trace_add("write", _toggle_price_field)
@@ -535,6 +796,16 @@ class ShortStayDialog(tk.Toplevel):
         self._recalc()
         self._check_repeat_guest()
         uc.center_window(self, parent.winfo_toplevel())
+
+    def _mark_paid(self):
+        """Recopie les montants dus dans les montants reçus."""
+        d = self._current_dict()
+        if not d["arrival"] or not d["departure"]:
+            uc.warn("Réservation", "Indiquez d'abord les dates d'arrivée et de départ.")
+            return
+        t = calc.short_stay_totals({**d, "cancelled": 0})
+        self.v_accom_coll.set(f"{t['accommodation_amount']:.2f}")
+        self.v_tax_coll.set(f"{t['tourist_tax_due']:.2f}")
 
     def _suggest_seasonal_rate(self):
         """Pré-remplit le prix/nuit d'après la grille tarifaire (Paramètres
@@ -583,6 +854,8 @@ class ShortStayDialog(tk.Toplevel):
             "accommodation_amount_override": f(override_raw) if override_raw else None,
             "accom_collected": f(self.v_accom_coll.get()),
             "tax_collected": f(self.v_tax_coll.get()),
+            "cancelled": self.row["cancelled"] if self.row else 0,
+            "cancel_kept_amount": self.row["cancel_kept_amount"] if self.row else 0,
         }
 
     def _recalc(self):
@@ -599,10 +872,10 @@ class ShortStayDialog(tk.Toplevel):
         self.calc_labels["accommodation_amount"].configure(text=accom_text)
         self.calc_labels["tourist_tax_due"].configure(text=uc.euros(t["tourist_tax_due"]))
         self.calc_labels["total_due"].configure(text=uc.euros(t["total_due"]))
-        self.calc_labels["commission_amount"].configure(text=uc.euros(t["commission_amount"]) + f"  ({uc.pct(t['commission_pct']*100)})")
-        self.calc_labels["net_expected_accom"].configure(text=uc.euros(t["net_expected_accom"]))
         self.calc_labels["total_collected"].configure(text=uc.euros(t["total_collected"]))
-        if t["is_owner_free"]:
+        if d["cancelled"]:
+            color = uc.COLOR_TEXT_MUTED
+        elif t["is_owner_free"]:
             color = uc.COLOR_OWNER
         elif t["status"] == "Soldé":
             color = uc.COLOR_OK
@@ -612,7 +885,10 @@ class ShortStayDialog(tk.Toplevel):
             color = uc.COLOR_DANGER
         self.calc_labels["balance_due"].configure(text=uc.euros(t["balance_due"]), foreground=color)
         self.calc_labels["status"].configure(text=t["status"], foreground=color)
-        if t["is_owner_free"]:
+        if t["is_owner_free"] or t["is_fixed_total"]:
+            self.owner_notice.configure(
+                text="Invité de la direction : rien à payer, ni hébergement ni taxe de séjour." if t["is_owner_free"]
+                else "Montant fixe : à taper dans « OU montant total reçu », taxe comprise.")
             self.owner_notice.pack(anchor="w", pady=(0, 8), before=self.calc_labels["nights"].master)
         else:
             self.owner_notice.pack_forget()
@@ -625,9 +901,9 @@ class ShortStayDialog(tk.Toplevel):
             (self.v_guests, "Nombre de personnes"),
             (self.v_exempt, "Dont exonérés (mineurs)"),
             (self.v_price, "Prix de la nuitée"),
-            (self.v_accom_override, "Montant hébergement total"),
-            (self.v_accom_coll, "Hébergement encaissé"),
-            (self.v_tax_coll, "Taxe de séjour encaissée"),
+            (self.v_accom_override, "Montant total"),
+            (self.v_accom_coll, "Hébergement reçu"),
+            (self.v_tax_coll, "Taxe de séjour reçue"),
         ]
         for var, label in checks:
             raw = var.get().strip()
@@ -644,7 +920,7 @@ class ShortStayDialog(tk.Toplevel):
             uc.warn("Réservation", "Le nom du client est obligatoire.")
             return
         if not self.v_channel.get().strip():
-            uc.warn("Réservation", "Choisissez un canal de réservation (utilisé pour calculer la commission).")
+            uc.warn("Réservation", "Choisissez un canal de réservation.")
             return
         if not self.arr_field.is_valid() or not self.dep_field.is_valid():
             uc.warn("Réservation", "Dates d'arrivée / départ invalides (format JJ/MM/AAAA).")
@@ -657,32 +933,41 @@ class ShortStayDialog(tk.Toplevel):
             uc.warn("Réservation", f"Valeur numérique invalide pour « {bad_field} ».")
             return
 
+        if db.channel_is_fixed_total(self.v_channel.get()) and not self.v_accom_override.get().strip():
+            uc.warn("Réservation", "Indiquez le montant fixe convenu dans « OU montant total reçu ».")
+            return
+
         room_no = self.v_room.get().strip() or None
+        if room_no and db.is_staff_room(room_no):
+            uc.warn("Réservation", f"Le logement {room_no} est réservé au personnel : il ne peut pas être loué.")
+            return
         if room_no and room_no not in self.known_rooms:
             if not uc.confirm(
                 "Logement inconnu",
-                f"Le logement « {room_no} » ne figure pas dans la liste des 42 logements.\n"
+                f"Le logement « {room_no} » ne figure pas dans la liste des logements.\n"
                 "Il s'agit peut-être d'une erreur de saisie.\n\nEnregistrer quand même ?",
             ):
                 return
-        if room_no:
+        if room_no and not (self.row and self.row["cancelled"]):
             exclude_id = None if self.is_new else self.row["id"]
             conflicts = db.overlapping_short_stays(
                 room_no, self.arr_field.get_iso(), self.dep_field.get_iso(), exclude_id=exclude_id
             )
             if conflicts:
-                names = "\n".join(
-                    f"- {c['client']} ({uc.iso_to_display(c['arrival'])} → {uc.iso_to_display(c['departure'])})"
-                    for c in conflicts
-                )
                 if not uc.confirm(
                     "Chevauchement de réservation",
                     f"Le logement {room_no} est déjà réservé sur une période qui chevauche celle-ci :\n\n"
-                    f"{names}\n\nEnregistrer quand même ?",
+                    f"{overlap_text(conflicts)}\n\nEnregistrer quand même ?",
                 ):
                     return
 
         d = self._current_dict()
+        if db.channel_is_fixed_total(d["channel"]):
+            # Le client règle un seul montant : la part de taxe est mise de
+            # côté ici, pour que la déclaration de taxe de séjour soit juste.
+            received = d["accom_collected"] + d["tax_collected"]
+            d["tax_collected"] = min(received, calc.short_stay_totals({**d, "cancelled": 0})["tourist_tax_due"])
+            d["accom_collected"] = round(received - d["tax_collected"], 2)
         d.update({
             "reservation_no": self.v_resno.get().strip(),
             "booking_date": self.bdate_field.get_iso(),
@@ -720,11 +1005,6 @@ class ShortStayDialog(tk.Toplevel):
         self.destroy()
 
     def _delete(self):
-        if uc.confirm("Supprimer", f"Supprimer la réservation de {self.row['client']} ?"):
-            db.log_action(
-                session.current_user(), "Réservation : suppression",
-                f"{self.row['client']} — logement {self.row['room_no'] or '—'}",
-            )
-            db.delete_short_stay(self.row["id"])
+        if confirm_and_delete(self.row):
             self.on_saved()
             self.destroy()

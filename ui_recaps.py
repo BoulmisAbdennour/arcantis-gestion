@@ -1,6 +1,6 @@
 """Onglet 'Récapitulatifs' : recap journalier et recap mensuel."""
 import tkinter as tk
-from tkinter import ttk, filedialog
+from tkinter import ttk
 
 import calculations as calc
 import db
@@ -72,12 +72,12 @@ class MonthlyRecapFrame(ttk.Frame):
         ttk.Button(toolbar, text="Déclaration taxe de séjour...", command=self._export_declaration).pack(
             side="right")
 
-        columns = ("month", "reservations", "nights", "revenue", "tax_due", "tax_collected", "accom_collected")
-        headers = ["Mois", "Résa.", "Nuitées", "CA hébergement", "Taxe due", "Taxe encaissée", "Hébergement encaissé"]
+        columns = ("month", "reservations", "nights", "revenue", "tax_due", "tax_collected", "accom_collected", "cancellations", "cancel_kept")
+        headers = ["Mois", "Résa.", "Nuitées", "CA hébergement", "Taxe due", "Taxe encaissée", "Héberg. encaissé", "Annulations", "Conservé sur annul."]
         self.tree = ttk.Treeview(self, columns=columns, show="headings", height=13)
         for c, h in zip(columns, headers):
             self.tree.heading(c, text=h)
-            self.tree.column(c, width=130, anchor="center" if c != "month" else "w")
+            self.tree.column(c, width=115, anchor="center" if c != "month" else "w")
         self.tree.pack(fill="both", expand=True, padx=16, pady=(0, 8))
         self.tree.tag_configure("total", font=uc.FONT_BOLD)
         self.tree.tag_configure("odd", background="#F8FAFC")
@@ -96,8 +96,9 @@ class MonthlyRecapFrame(ttk.Frame):
             year = int(self.year_var.get())
         except ValueError:
             return
-        short_stays = db.list_short_stays()
-        totals = {"reservations": 0, "nights": 0, "revenue": 0.0, "tax_due": 0.0, "tax_collected": 0.0, "accom_collected": 0.0}
+        short_stays = db.list_short_stays(include_cancelled=True)
+        totals = {"reservations": 0, "nights": 0, "revenue": 0.0, "tax_due": 0.0, "tax_collected": 0.0, "accom_collected": 0.0,
+                  "cancellations": 0, "cancel_kept": 0.0}
         revenue_by_month = []
         for m in range(1, 13):
             r = calc.monthly_recap(year, m, short_stays)
@@ -107,10 +108,12 @@ class MonthlyRecapFrame(ttk.Frame):
             self.tree.insert("", "end", values=(
                 MONTH_NAMES[m - 1], r["reservations"], r["nights"], uc.euros(r["revenue"]),
                 uc.euros(r["tax_due"]), uc.euros(r["tax_collected"]), uc.euros(r["accom_collected"]),
+                r["cancellations"], uc.euros(r["cancel_kept"]),
             ), tags=("odd",) if m % 2 == 0 else ())
         self.tree.insert("", "end", values=(
             "Total année", totals["reservations"], totals["nights"], uc.euros(totals["revenue"]),
             uc.euros(totals["tax_due"]), uc.euros(totals["tax_collected"]), uc.euros(totals["accom_collected"]),
+            totals["cancellations"], uc.euros(totals["cancel_kept"]),
         ), tags=("total",))
         self.chart.set_data(
             [m[:1] for m in ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"]],
@@ -123,16 +126,9 @@ class MonthlyRecapFrame(ttk.Frame):
         except ValueError:
             uc.warn("Déclaration", "Année invalide.")
             return
-        path = filedialog.asksaveasfilename(
-            title="Enregistrer la déclaration de taxe de séjour", defaultextension=".pdf",
-            initialfile=f"Declaration taxe de sejour {year}.pdf", filetypes=[("Document PDF", "*.pdf")],
+        import pdf_tourist_tax
+        uc.PdfActionDialog(
+            self, f"Déclaration de taxe de séjour {year}",
+            lambda path: pdf_tourist_tax.export_tourist_tax_declaration(path, year),
+            f"Declaration taxe de sejour {year}.pdf",
         )
-        if not path:
-            return
-        try:
-            import pdf_tourist_tax
-            pdf_tourist_tax.export_tourist_tax_declaration(path, year)
-        except Exception as exc:  # noqa: BLE001
-            uc.error("Déclaration", f"Échec de la génération :\n{exc}")
-            return
-        uc.info("Document créé", f"Fichier créé :\n{path}")

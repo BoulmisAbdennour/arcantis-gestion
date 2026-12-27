@@ -70,14 +70,14 @@ def export_tourist_tax_declaration(path, year):
     story.append(Spacer(1, 12 * mm))
 
     short_stays = db.list_short_stays()
-    rows = [["Mois", "Nuitées taxables", "Taxe due", "Taxe encaissée"]]
+    rows = [["Mois", "Nuitées taxables*", "Taxe due", "Taxe encaissée"]]
     totals = {"nights": 0, "tax_due": 0.0, "tax_collected": 0.0}
     for m in range(1, 13):
         r = calc.monthly_recap(year, m, short_stays)
-        totals["nights"] += r["nights"]
+        totals["nights"] += r["taxable_nights"]
         totals["tax_due"] += r["tax_due"]
         totals["tax_collected"] += r["tax_collected"]
-        rows.append([MONTH_NAMES[m - 1], str(r["nights"]), uc.euros(r["tax_due"]), uc.euros(r["tax_collected"])])
+        rows.append([MONTH_NAMES[m - 1], str(r["taxable_nights"]), uc.euros(r["tax_due"]), uc.euros(r["tax_collected"])])
     rows.append(["TOTAL ANNÉE", str(totals["nights"]), uc.euros(totals["tax_due"]), uc.euros(totals["tax_collected"])])
 
     table = Table(rows, colWidths=[50 * mm, 40 * mm, 40 * mm, 40 * mm])
@@ -93,6 +93,7 @@ def export_tourist_tax_declaration(path, year):
     story.append(Spacer(1, 10 * mm))
 
     story.append(Paragraph(
+        "* Nombre de personnes non exonérées × nombre de nuits. Les réservations annulées ne sont pas comptées.<br/><br/>"
         "Ce document reprend les nuitées et montants de taxe de séjour calculés par le programme à partir "
         "des réservations enregistrées (arrivées de l'année indiquée). Il ne remplace pas le formulaire "
         "officiel de la commune : les chiffres ci-dessus sont destinés à être recopiés dans la déclaration "

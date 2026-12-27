@@ -36,18 +36,18 @@ def export_workbook(path, sections=None, date_from=None, date_to=None):
         _header(ws, [
             "N° réservation", "Date résa", "Logement", "Client", "Téléphone", "Email", "Canal",
             "Arrivée", "Départ", "Nuits", "Pers.", "Dont exonérés", "Prix/nuit",
-            "Montant hébergement", "Taxe de séjour due", "Total dû", "Commission %",
-            "Net attendu hébergement", "Hébergement encaissé", "Taxe encaissée",
+            "Montant hébergement", "Taxe de séjour due", "Total dû", "Hébergement encaissé", "Taxe encaissée",
             "Reste à encaisser", "Statut", "Observations",
+            "Annulée le", "Motif d'annulation", "Montant conservé",
         ])
-        stays = db.list_short_stays(date_from=date_from, date_to=date_to) if (date_from or date_to) else db.list_short_stays()
+        stays = db.list_short_stays(date_from=date_from, date_to=date_to, include_cancelled=True)
         for r in stays:
             t = calc.short_stay_totals(r)
             ws.append([
                 r["reservation_no"], r["booking_date"], r["room_no"], r["client"], r["phone"], r["client_email"], r["channel"],
                 r["arrival"], r["departure"], t["nights"], r["guests"], r["guests_exempt"], t["effective_nightly_price"],
-                t["accommodation_amount"], t["tourist_tax_due"], t["total_due"], round(t["commission_pct"] * 100, 2),
-                t["net_expected_accom"], r["accom_collected"], r["tax_collected"], t["balance_due"], t["status"], r["notes"],
+                t["accommodation_amount"], t["tourist_tax_due"], t["total_due"], r["accom_collected"], r["tax_collected"], t["balance_due"], t["status"], r["notes"],
+                r["cancelled_at"], r["cancel_reason"], r["cancel_kept_amount"] if r["cancelled"] else None,
             ])
 
     # ---- Longs séjours --------------------------------------------------
@@ -68,12 +68,13 @@ def export_workbook(path, sections=None, date_from=None, date_to=None):
     # ---- Récap mensuel ----------------------------------------------------
     if "monthly_recap" in sections:
         ws = wb.create_sheet("Récap mensuel")
-        _header(ws, ["Mois", "Réservations", "Nuitées", "CA hébergement (€)", "Taxe due (€)", "Taxe encaissée (€)", "Hébergement encaissé (€)"])
+        _header(ws, ["Mois", "Réservations", "Nuitées", "CA hébergement (€)", "Taxe due (€)", "Taxe encaissée (€)", "Hébergement encaissé (€)", "Annulations", "Conservé sur annulations (€)"])
         year = int(db.get_setting("year", "2026"))
-        short_stays = db.list_short_stays()
+        short_stays = db.list_short_stays(include_cancelled=True)
         for month in range(1, 13):
             m = calc.monthly_recap(year, month, short_stays)
-            ws.append([m["month"], m["reservations"], m["nights"], m["revenue"], m["tax_due"], m["tax_collected"], m["accom_collected"]])
+            ws.append([m["month"], m["reservations"], m["nights"], m["revenue"], m["tax_due"], m["tax_collected"], m["accom_collected"],
+                       m["cancellations"], m["cancel_kept"]])
 
     if not wb.sheetnames:
         wb.create_sheet("Export")

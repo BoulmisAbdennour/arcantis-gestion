@@ -1,9 +1,13 @@
 """Petits composants et aides réutilisés par tous les écrans."""
+import glob
 import os
+import subprocess
 import sys
+import tempfile
+import time
 import traceback
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import filedialog, ttk, messagebox
 from datetime import date, datetime
 
 import db
@@ -11,6 +15,7 @@ import db
 FONT_NORMAL = ("Segoe UI", 10)
 FONT_BOLD = ("Segoe UI", 10, "bold")
 FONT_SMALL = ("Segoe UI", 9)
+FONT_STRIKE = ("Segoe UI", 10, "overstrike")
 FONT_TITLE = ("Segoe UI", 15, "bold")
 FONT_SECTION = ("Segoe UI", 11, "bold")
 FONT_KPI = ("Segoe UI", 22, "bold")
@@ -42,7 +47,7 @@ COLOR_DANGER_BG = "#FFE4E6"
 COLOR_OWNER = "#9333EA"  # séjours propriétaire (gratuits) : violet, distinct du vert/orange/rouge d'encaissement
 COLOR_OWNER_BG = "#F3E8FF"
 
-APP_VERSION = "1.0"
+APP_VERSION = "1.2"
 APP_AUTHOR = "Ing. Boulmis Abdennour"
 APP_GITHUB = "github.com/BoulmisAbdennour"
 APP_CREDIT = f"{db.APP_NAME} {APP_VERSION} — Powered by {APP_AUTHOR} ({APP_GITHUB})"
@@ -105,6 +110,82 @@ def warn(title, message):
 
 def error(title, message):
     messagebox.showerror(title, message)
+
+
+def print_pdf(title, generate):
+    """Imprime un document sans demander où l'enregistrer. generate(chemin)
+    crée le PDF, dans le dossier temporaire du PC. Retourne True si réussi."""
+    for old in glob.glob(os.path.join(tempfile.gettempdir(), "arcantis_*.pdf")):
+        try:  # ces fichiers contiennent des noms de clients : ne pas les accumuler
+            if time.time() - os.path.getmtime(old) > 86400:
+                os.remove(old)
+        except OSError:
+            pass
+    try:
+        fd, path = tempfile.mkstemp(suffix=".pdf", prefix="arcantis_")
+        os.close(fd)
+        generate(path)
+    except Exception as exc:  # noqa: BLE001
+        error(title, f"Échec de la génération :\n{exc}")
+        return False
+    try:
+        if not sys.platform.startswith("win"):
+            subprocess.run(["lp" if sys.platform == "darwin" else "xdg-open", path], check=False)
+            return True
+        try:
+            os.startfile(path, "print")  # noqa: S606 - verbe standard Windows
+        except OSError:
+            # Certains lecteurs (Edge...) ne savent pas imprimer sur commande :
+            # on ouvre le document, il reste à lancer l'impression.
+            os.startfile(path)  # noqa: S606
+            info(title, "Le document est ouvert : appuyez sur Ctrl + P pour l'imprimer.")
+        return True
+    except OSError as exc:
+        error(title, "Aucun programme de ce PC ne sait ouvrir les PDF.\n"
+                     f"Le document a été créé ici :\n{path}\n\n{exc}")
+        return False
+
+
+def save_pdf(title, generate, default_name):
+    """Demande où enregistrer le document, puis le crée. Retourne son chemin,
+    ou None si abandonné."""
+    path = filedialog.asksaveasfilename(
+        title=title, defaultextension=".pdf", initialfile=default_name, filetypes=[("Document PDF", "*.pdf")],
+    )
+    if not path:
+        return None
+    try:
+        generate(path)
+    except Exception as exc:  # noqa: BLE001
+        error(title, f"Échec de la génération :\n{exc}")
+        return None
+    info("Document créé", f"Fichier créé :\n{path}")
+    return path
+
+
+class PdfActionDialog(tk.Toplevel):
+    """Imprimer directement un document, ou l'enregistrer."""
+
+    def __init__(self, parent, title, generate, default_name):
+        super().__init__(parent)
+        self.title(title)
+        self.resizable(False, False)
+        self.transient(parent.winfo_toplevel())
+        self.grab_set()
+        outer = ttk.Frame(self, padding=18)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text=title, font=FONT_BOLD).pack(anchor="w", pady=(0, 14))
+        btns = ttk.Frame(outer)
+        btns.pack(fill="x")
+
+        def run(action):
+            if action():
+                self.destroy()
+        accent_button(btns, "Imprimer", lambda: run(lambda: print_pdf(title, generate))).pack(side="left")
+        ttk.Button(btns, text="Enregistrer le PDF...",
+                   command=lambda: run(lambda: save_pdf(title, generate, default_name))).pack(side="left", padx=8)
+        ttk.Button(btns, text="Fermer", command=self.destroy).pack(side="left")
+        center_window(self, parent.winfo_toplevel())
 
 
 def _log_crash(exc_type, exc_value, exc_tb):
@@ -360,6 +441,17 @@ def status_badge(parent, text, color, bg=None):
     dot.pack(side="left", padx=(0, 6))
     tk.Label(f, text=text, bg=bg or COLOR_CARD, fg=COLOR_TEXT, font=FONT_NORMAL).pack(side="left")
     return f
+
+
+def pack_with_scrollbar(tree, **pack_options):
+    """Place un Treeview avec une barre de défilement verticale."""
+    holder = ttk.Frame(tree.master)
+    holder.pack(fill="both", expand=True, **pack_options)
+    bar = ttk.Scrollbar(holder, orient="vertical", command=tree.yview)
+    bar.pack(side="right", fill="y")
+    tree.configure(yscrollcommand=bar.set)
+    tree.pack(in_=holder, side="left", fill="both", expand=True)
+    tree.lift(holder)
 
 
 def style_treeview(style):

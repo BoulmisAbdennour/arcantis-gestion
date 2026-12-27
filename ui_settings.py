@@ -1,6 +1,6 @@
 """Onglet 'Paramètres' : infos générales, canaux, import / export."""
 import os
-import shutil
+import sqlite3
 import tkinter as tk
 from tkinter import ttk, filedialog
 from datetime import datetime
@@ -71,10 +71,9 @@ class ChannelsFrame(ttk.Frame):
         super().__init__(parent)
         ttk.Label(
             self,
-            text="Un canal marqué « Propriétaire (gratuit) » force le prix d'hébergement à 0 € et ne génère "
-                 "jamais de commission ni de facture d'hébergement pour les réservations qui l'utilisent "
-                 "(utile pour les séjours de clients directs du propriétaire, qui ne paient rien) : la taxe "
-                 "de séjour, elle, reste due normalement.",
+            text="Trois types de canal. Payant : prix du séjour + taxe de séjour. Gratuit : invité de la "
+                 "direction, rien à payer, ni hébergement ni taxe, et pas de facture. Montant fixe : le client "
+                 "paie seulement le montant convenu, taxe de séjour comprise.",
             foreground=uc.COLOR_TEXT_MUTED, justify="left", wraplength=760,
         ).pack(anchor="w", padx=16, pady=(14, 0))
 
@@ -83,13 +82,11 @@ class ChannelsFrame(ttk.Frame):
         uc.accent_button(toolbar, "Ajouter / modifier...", self._edit).pack(side="left")
         ttk.Button(toolbar, text="Supprimer", command=self._delete).pack(side="left", padx=(8, 0))
 
-        columns = ("name", "commission", "owner_free")
+        columns = ("name", "owner_free")
         self.tree = ttk.Treeview(self, columns=columns, show="headings", height=12)
         self.tree.heading("name", text="Canal de réservation")
-        self.tree.heading("commission", text="Commission (%)")
         self.tree.heading("owner_free", text="Type")
         self.tree.column("name", width=260)
-        self.tree.column("commission", width=120, anchor="center")
         self.tree.column("owner_free", width=200, anchor="center")
         self.tree.pack(fill="both", expand=True, padx=16, pady=(0, 16))
         self.tree.bind("<Double-1>", lambda e: self._edit())
@@ -105,10 +102,9 @@ class ChannelsFrame(ttk.Frame):
                 "", "end", iid=c["name"],
                 values=(
                     c["name"],
-                    "—" if owner_free else uc.pct(c["commission_pct"] * 100),
-                    "Propriétaire (gratuit)" if owner_free else "Payant",
+                    "Gratuit" if owner_free else "Montant fixe" if c["is_fixed_total"] else "Payant",
                 ),
-                tags=("owner_free",) if owner_free else (),
+                tags=("owner_free",) if owner_free or c["is_fixed_total"] else (),
             )
 
     def _edit(self):
@@ -121,40 +117,25 @@ class ChannelsFrame(ttk.Frame):
         form = ttk.Frame(win, padding=16)
         form.pack()
         name_var = tk.StringVar(value=current or "")
-        pct_var = tk.StringVar(value="0")
-        owner_free_var = tk.BooleanVar(value=False)
+        type_var = tk.StringVar(value="Payant")
         if current:
-            pct_var.set(f"{db.channel_commission(current) * 100:.1f}".replace(".", ","))
-            owner_free_var.set(db.channel_is_owner_free(current))
+            if db.channel_is_owner_free(current):
+                type_var.set("Gratuit")
+            elif db.channel_is_fixed_total(current):
+                type_var.set("Montant fixe")
         ttk.Label(form, text="Nom du canal").grid(row=0, column=0, sticky="w")
         ttk.Entry(form, textvariable=name_var, width=28).grid(row=0, column=1, pady=4)
-        ttk.Label(form, text="Commission (%)").grid(row=1, column=0, sticky="w")
-        pct_entry = ttk.Entry(form, textvariable=pct_var, width=28)
-        pct_entry.grid(row=1, column=1, pady=4)
-        owner_chk = ttk.Checkbutton(
-            form, text="Canal « propriétaire (gratuit) » — hébergement non facturé, pas de commission",
-            variable=owner_free_var,
-        )
-        owner_chk.grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
-
-        def _toggle_pct(*_a):
-            pct_entry.configure(state="disabled" if owner_free_var.get() else "normal")
-            if owner_free_var.get():
-                pct_var.set("0")
-        owner_free_var.trace_add("write", _toggle_pct)
-        _toggle_pct()
+        ttk.Label(form, text="Type").grid(row=1, column=0, sticky="w")
+        ttk.Combobox(form, values=["Payant", "Gratuit", "Montant fixe"], textvariable=type_var, width=25,
+                     state="readonly").grid(row=1, column=1, pady=4)
 
         def save():
             name = name_var.get().strip()
             if not name:
                 uc.warn("Canal", "Le nom est obligatoire.")
                 return
-            try:
-                pct = 0.0 if owner_free_var.get() else float(pct_var.get().replace(",", ".")) / 100
-            except ValueError:
-                uc.warn("Canal", "Commission invalide.")
-                return
-            db.upsert_channel(name, pct, is_owner_free=owner_free_var.get())
+            db.upsert_channel(name, is_owner_free=type_var.get() == "Gratuit",
+                              is_fixed_total=type_var.get() == "Montant fixe")
             self.refresh()
             win.destroy()
 
@@ -170,8 +151,8 @@ class ChannelsFrame(ttk.Frame):
         if usage:
             message = (
                 f"{usage} réservation(s) utilisent encore le canal « {name} ».\n"
-                "Si vous le supprimez, leur commission sera recalculée à 0 % "
-                "(le canal n'existera plus pour les retrouver).\n\n"
+                "Elles garderont son nom, mais il ne sera plus proposé dans la liste.\n"
+                "S'il s'agit d'un canal gratuit ou à montant fixe, leurs montants seront recalculés comme payants.\n\n"
                 "Supprimer quand même ?"
             )
         else:
@@ -530,7 +511,7 @@ class ImportExportFrame(ttk.Frame):
         ttk.Label(
             inner,
             text="Choisissez le format (PDF et/ou Excel), le contenu (chambres, séjours, récapitulatif) et\n"
-                 "la période avant de générer le fichier — prêt à imprimer ou à transmettre au propriétaire.",
+                 "la période avant de générer le fichier — prêt à imprimer ou à transmettre à la direction.",
             foreground=uc.COLOR_TEXT_MUTED, justify="left",
         ).pack(anchor="w", pady=(2, 8))
         uc.accent_button(inner, "Exporter un rapport...", self._export_dialog).pack(anchor="w")
@@ -543,6 +524,7 @@ class ImportExportFrame(ttk.Frame):
             foreground=uc.COLOR_TEXT_MUTED,
         ).pack(anchor="w", pady=(2, 8))
         ttk.Button(inner, text="Enregistrer une copie de sauvegarde...", command=self._backup).pack(anchor="w")
+        ttk.Button(inner, text="Restaurer une sauvegarde...", command=self._restore).pack(anchor="w", pady=(8, 0))
 
         ttk.Separator(inner).pack(fill="x", pady=16)
         uc.section_title(inner, "Sauvegarde automatique quotidienne").pack(anchor="w")
@@ -594,8 +576,32 @@ class ImportExportFrame(ttk.Frame):
         if not path:
             return
         try:
-            shutil.copy2(db.db_path(), path)
-        except OSError as exc:
+            db.manual_backup(path)
+        except (OSError, ValueError, sqlite3.Error) as exc:
             uc.error("Sauvegarde", f"Échec de la sauvegarde :\n{exc}")
             return
         uc.info("Sauvegarde terminée", f"Copie enregistrée :\n{path}")
+
+    def _restore(self):
+        path = filedialog.askopenfilename(
+            title="Choisir une sauvegarde", initialdir=os.path.join(db.app_dir(), "Sauvegardes"),
+            filetypes=[("Base de données", "*.db")],
+        )
+        if not path:
+            return
+        when = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%d/%m/%Y à %H:%M")
+        if not uc.confirm(
+            "Restaurer une sauvegarde",
+            f"Remplacer toutes les données actuelles par celles de ce fichier ?\n\n{path}\n(du {when})\n\n"
+            "Tout ce qui a été saisi depuis cette date disparaîtra de l'écran. Une copie des données "
+            "actuelles est faite juste avant, dans le dossier « Sauvegardes ».",
+        ):
+            return
+        try:
+            safety = db.restore_database(path)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            uc.error("Restauration", f"La restauration n'a pas pu se terminer :\n{exc}")
+            return
+        uc.info("Restauration terminée",
+                f"Le programme va se fermer : relancez-le.\n\nVos données d'avant sont dans :\n{safety}")
+        self.winfo_toplevel().destroy()

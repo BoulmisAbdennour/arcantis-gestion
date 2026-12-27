@@ -72,7 +72,8 @@ class ExportOptionsDialog(tk.Toplevel):
         btns = ttk.Frame(outer)
         btns.pack(fill="x", pady=(8, 0))
         ttk.Button(btns, text="Annuler", command=self.destroy).pack(side="right")
-        uc.accent_button(btns, "Générer...", self._generate).pack(side="right", padx=(0, 8))
+        uc.accent_button(btns, "Enregistrer...", self._generate).pack(side="right", padx=(0, 8))
+        uc.accent_button(btns, "Imprimer", self._print).pack(side="right", padx=(0, 8))
 
         uc.center_window(self, parent.winfo_toplevel())
 
@@ -97,6 +98,19 @@ class ExportOptionsDialog(tk.Toplevel):
             uc.warn("Export", "Dates de la plage personnalisée invalides (format JJ/MM/AAAA).")
             return False
         return self.date_from.get_iso(), self.date_to.get_iso()
+
+    def _print(self):
+        """Impression directe du rapport PDF, quel que soit le format coché."""
+        sections = {code for code, var in self.section_vars.items() if var.get()}
+        if not sections:
+            uc.warn("Export", "Sélectionnez au moins un contenu à inclure.")
+            return
+        date_range = self._date_range()
+        if date_range is False:
+            return
+        if uc.print_pdf("Impression du rapport", lambda path: pdf_exporter.export_pdf(
+                path, sections=sections, date_from=date_range[0], date_to=date_range[1])):
+            self.destroy()
 
     def _generate(self):
         sections = {code for code, var in self.section_vars.items() if var.get()}

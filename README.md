@@ -25,7 +25,7 @@ formule cassée, un fichier écrasé par erreur ou une version différente ouver
 une après-midi à tout reconstituer.
 
 **Arcantis Gestion** est né de ce besoin très concret : un outil qui calcule la taxe de séjour et les
-commissions automatiquement, qui ne peut pas être corrompu par une formule effacée, qui fonctionne sans
+soldes automatiquement, qui ne peut pas être corrompu par une formule effacée, qui fonctionne sans
 connexion internet ni abonnement mensuel, et qui respecte les obligations françaises du secteur (TVA,
 taxe de séjour, registre des voyageurs) dès la conception — plutôt que d'adapter un PMS international
 généraliste qui ne les gère qu'à moitié.
@@ -46,9 +46,10 @@ généraliste qui ne les gère qu'à moitié.
 ### Exploitation quotidienne
 - **Tableau de bord** : taux d'occupation, arrivées/départs du jour, taxe de séjour due, chiffre d'affaires.
 - **Chambres** : état des 42 logements en un clic (libre et propre, libre et sale, occupée, réservée,
-  option, hors service), liste de ménage imprimable triée par priorité.
-- **Courts séjours** : réservations avec calcul automatique du montant dû, de la commission par canal et
-  de la taxe de séjour ; détection des chevauchements de réservation et des clients fidèles.
+  option, hors service), liste de ménage imprimable avec les arrivées du jour en priorité, et chambre du
+  personnel suivie à part (ménage uniquement, jamais louée).
+- **Courts séjours** : réservations avec calcul automatique du montant dû et de la taxe de séjour ;
+  annulations conservées avec date, motif et montant gardé ; détection des chevauchements de réservation et des clients fidèles.
 - **Longs séjours** : conventions d'hébergement longue durée avec suivi des loyers encaissés mois par mois.
 - **Cahier de liaison** : notes partagées entre réceptionnistes qui se relaient, visibles dès l'ouverture
   du programme.
@@ -57,8 +58,8 @@ généraliste qui ne les gère qu'à moitié.
 - **Facturation client** : facture PDF au format légal français (HT/TVA/TTC ou franchise en base selon le
   régime de TVA de l'établissement), numérotation séquentielle et définitive, envoi par email ou impression
   directe.
-- **Canaux « propriétaire (gratuit) »** : gestion dédiée des séjours offerts par le propriétaire (prix à 0 €,
-  pas de commission, taxe de séjour toujours due) — génère une attestation de mise à disposition gracieuse
+- **Canaux « Direction »** : invités de la direction (rien à payer, ni hébergement ni taxe) et séjours à montant
+  fixe convenu (taxe de séjour comprise). Pour un séjour gratuit, le programme génère une attestation de mise à disposition gracieuse
   au lieu d'une facture.
 - **Attestations d'hébergement** : document prêt à imprimer, signer et tamponner par le directeur pour les
   occupants en long séjour (CAF, préfecture, banque, employeur...).
@@ -72,7 +73,8 @@ généraliste qui ne les gère qu'à moitié.
   période.
 - **Utilisateurs et journal d'activité** : comptes facultatifs (nom + code PIN) pour savoir qui a modifié
   un prix ou supprimé une réservation.
-- **Sauvegarde automatique quotidienne** de la base, en plus de la sauvegarde manuelle à la demande.
+- **Sauvegarde automatique quotidienne** de la base, en plus de la sauvegarde manuelle, avec restauration
+  depuis le programme et copie de sécurité avant chaque mise à jour.
 - **Export de rapports** (PDF et/ou Excel) avec choix du contenu et de la période.
 
 ## Captures d'écran
@@ -135,12 +137,13 @@ Deux options, toutes les deux basées sur [PyInstaller](https://pyinstaller.org/
 pms/
 ├── app.py                 # Point d'entrée, fenêtre principale, menu
 ├── db.py                  # Schéma SQLite et toutes les fonctions CRUD
-├── calculations.py        # Calculs métier (taxe de séjour, commissions, recaps)
+├── calculations.py        # Calculs métier (taxe de séjour, soldes, recaps)
 ├── session.py             # Identité de l'utilisateur connecté (facultatif)
 ├── ui_*.py                # Un module par onglet / composant d'interface
 ├── pdf_*.py                # Génération des documents PDF (reportlab)
 ├── exporter.py             # Export Excel (openpyxl)
 ├── importer.py             # Import depuis un classeur Excel existant
+├── tests/                  # Tests automatiques (python -m unittest discover tests)
 ├── assets/                 # Icônes de l'application
 ├── docs/screenshots/       # Captures d'écran utilisées dans ce README
 └── .github/workflows/      # Construction automatique de l'exécutable

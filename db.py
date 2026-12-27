@@ -4,13 +4,31 @@ Une seule base de données locale (fichier .db) stocke tout : chambres,
 courts séjours, longs séjours, paramètres. Pas de serveur, pas de réseau.
 """
 import os
-import shutil
+import re
 import sqlite3
 import sys
 from datetime import datetime
+from pathlib import Path
 
 APP_NAME = "Arcantis Gestion"
 DB_FILENAME = "arcantis.db"
+
+# Version de la structure de la base (PRAGMA user_version). À augmenter à
+# chaque ajout de colonne ou de table : une copie de sécurité est alors faite
+# automatiquement avant de mettre à jour une base déjà en service.
+SCHEMA_VERSION = 3
+
+# Chambre où dort le personnel du matin (voir init_db).
+STAFF_ROOM_NO = "322"
+
+# Séjours accordés par la direction : invités qui ne paient rien, ou clients
+# qui paient seulement un montant convenu (taxe de séjour comprise).
+CHANNEL_FREE = "Direction (gratuit)"
+CHANNEL_FIXED = "Direction (montant fixe)"
+
+# Réglages lus pour chaque réservation affichée, gardés en mémoire pour ne pas
+# rouvrir la base plusieurs fois par ligne. Vidé à chaque modification.
+_cache = {}
 
 
 def app_dir():
@@ -197,7 +215,7 @@ DEFAULT_ROOM_STATUSES = [
 ]
 
 DEFAULT_CHANNELS = [
-    ("Booking.com", 0.186, 1, 0),
+    ("Booking.com", 0.0, 1, 0),
     ("Airbnb", 0.0, 2, 0),
     ("Expedia", 0.0, 3, 0),
     ("Site direct", 0.0, 4, 0),
@@ -205,7 +223,7 @@ DEFAULT_CHANNELS = [
     ("Sur place", 0.0, 6, 0),
     ("Entreprise / agence", 0.0, 7, 0),
     ("Plateforme moyenne durée", 0.0, 8, 0),
-    ("Propriétaire (gratuit)", 0.0, 9, 1),
+    (CHANNEL_FREE, 0.0, 9, 1),
     ("Autre", 0.0, 10, 0),
 ]
 
@@ -228,42 +246,102 @@ def connect():
     return conn
 
 
+def _copy_database(dest):
+    """Copie cohérente de la base (API de sauvegarde SQLite), vérifiée après
+    écriture. Lève une exception si la copie n'est pas utilisable."""
+    src = connect()
+    try:
+        dst = sqlite3.connect(dest)
+        try:
+            src.backup(dst)
+            if dst.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError(f"La copie de sauvegarde est illisible : {dest}")
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    return dest
+
+
+def safety_copy(prefix):
+    """Copie de sécurité avant une opération sensible, dans "Sauvegardes" à
+    côté de la base. Jamais effacée par la rotation automatique."""
+    folder = os.path.join(app_dir(), "Sauvegardes")
+    os.makedirs(folder, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    return _copy_database(os.path.join(folder, f"{prefix}_{stamp}.db"))
+
+
+def _add_column(conn, table, column, definition):
+    """Ajoute une colonne si elle manque. Une vraie erreur (base verrouillée
+    par un autre programme...) n'est pas masquée."""
+    if column not in {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def init_db():
-    """Crée les tables si besoin et pose des valeurs par défaut la toute première fois."""
+    """Crée les tables si besoin, pose les valeurs par défaut la toute première
+    fois, et met à jour une base créée par une version antérieure. La mise à
+    jour ne fait qu'ajouter : aucune donnée existante n'est modifiée."""
     first_time = not os.path.exists(db_path())
+    _cache.clear()
     conn = connect()
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    upgrading = version < SCHEMA_VERSION
+    if upgrading and not first_time:
+        conn.close()
+        safety_copy("AVANT-MISE-A-JOUR")  # en cas d'échec : on ne touche à rien
+        conn = connect()
     with conn:
         conn.executescript(SCHEMA)
-        try:
-            conn.execute("ALTER TABLE rooms ADD COLUMN auto_synced INTEGER NOT NULL DEFAULT 0")
-        except sqlite3.OperationalError:
-            pass  # colonne déjà présente (base créée par une version antérieure)
-        try:
-            conn.execute("ALTER TABLE short_stays ADD COLUMN accommodation_amount_override REAL")
-        except sqlite3.OperationalError:
-            pass  # colonne déjà présente (base créée par une version antérieure)
-        for ddl in (
-            "ALTER TABLE short_stays ADD COLUMN client_email TEXT",
-            "ALTER TABLE short_stays ADD COLUMN client_address TEXT",
-            "ALTER TABLE channels ADD COLUMN is_owner_free INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE short_stays ADD COLUMN client_nationality TEXT",
-            "ALTER TABLE short_stays ADD COLUMN client_birthdate TEXT",
-            "ALTER TABLE short_stays ADD COLUMN client_id_number TEXT",
-            "ALTER TABLE rooms ADD COLUMN cleaned_by TEXT",
-            "ALTER TABLE rooms ADD COLUMN cleaned_at TEXT",
+        for table, column, definition in (
+            ("rooms", "auto_synced", "INTEGER NOT NULL DEFAULT 0"),
+            ("short_stays", "accommodation_amount_override", "REAL"),
+            ("short_stays", "client_email", "TEXT"),
+            ("short_stays", "client_address", "TEXT"),
+            ("channels", "is_owner_free", "INTEGER NOT NULL DEFAULT 0"),
+            ("short_stays", "client_nationality", "TEXT"),
+            ("short_stays", "client_birthdate", "TEXT"),
+            ("short_stays", "client_id_number", "TEXT"),
+            ("rooms", "cleaned_by", "TEXT"),
+            ("rooms", "cleaned_at", "TEXT"),
+            # ---- version 2 : annulations, chambre du personnel
+            ("rooms", "is_staff", "INTEGER NOT NULL DEFAULT 0"),
+            ("short_stays", "cancelled", "INTEGER NOT NULL DEFAULT 0"),
+            ("short_stays", "cancelled_at", "TEXT"),
+            ("short_stays", "cancel_reason", "TEXT"),
+            ("short_stays", "cancel_kept_amount", "REAL NOT NULL DEFAULT 0"),
+            # ---- version 3 : canaux de la direction, notes modifiables
+            ("channels", "is_fixed_total", "INTEGER NOT NULL DEFAULT 0"),
+            ("handover_notes", "edited_at", "TEXT"),
         ):
-            try:
-                conn.execute(ddl)
-            except sqlite3.OperationalError:
-                pass  # colonne déjà présente (base créée par une version antérieure)
-        if not first_time:
-            # Ajoute le canal "Propriétaire (gratuit)" aux bases déjà en service
-            # (créées avant l'ajout de cette fonctionnalité), sans toucher aux
-            # canaux existants ni à leurs commissions.
+            _add_column(conn, table, column, definition)
+        if version < 2:
+            # Une seule fois : si la réception la supprime ensuite, elle ne
+            # revient pas. Une chambre 322 déjà créée à la main garde son état,
+            # et reste une chambre normale si elle a des réservations.
             conn.execute(
-                "INSERT OR IGNORE INTO channels(name, commission_pct, sort_order, is_owner_free) "
-                "VALUES ('Propriétaire (gratuit)', 0, 999, 1)"
+                "INSERT OR IGNORE INTO rooms(room_no, type, status, status_updated) "
+                "VALUES (?, 'ST', 'Libre et propre', ?)", (STAFF_ROOM_NO, now_iso()),
             )
+            conn.execute(
+                "UPDATE rooms SET is_staff=1 WHERE room_no=? "
+                "AND NOT EXISTS (SELECT 1 FROM short_stays WHERE room_no=rooms.room_no) "
+                "AND NOT EXISTS (SELECT 1 FROM long_stays WHERE room_no=rooms.room_no)", (STAFF_ROOM_NO,),
+            )
+        if not first_time:
+            if version < 3:
+                # L'ancien canal "Propriétaire (gratuit)" devient "Direction
+                # (gratuit)", y compris dans les réservations déjà saisies.
+                old = "Propriétaire (gratuit)"
+                conn.execute("UPDATE OR IGNORE channels SET name=? WHERE name=?", (CHANNEL_FREE, old))
+                conn.execute("DELETE FROM channels WHERE name=?", (old,))
+                for table in ("short_stays", "long_stays"):
+                    conn.execute(f"UPDATE {table} SET channel=? WHERE channel=?", (CHANNEL_FREE, old))
+                conn.execute(
+                    "INSERT OR IGNORE INTO channels(name, sort_order, is_owner_free) VALUES (?, 998, 1)",
+                    (CHANNEL_FREE,),
+                )
             for key, value in DEFAULT_SETTINGS.items():
                 conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)", (key, value))
             # Les couleurs d'état ne sont pas personnalisables depuis l'interface :
@@ -292,6 +370,13 @@ def init_db():
                 "INSERT OR IGNORE INTO payment_modes(name, typology, sort_order) VALUES (?, ?, ?)",
                 DEFAULT_PAYMENT_MODES,
             )
+        if version < 3:
+            conn.execute(
+                "INSERT OR IGNORE INTO channels(name, sort_order, is_fixed_total) VALUES (?, 999, 1)",
+                (CHANNEL_FIXED,),
+            )
+        if upgrading:
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.close()
     return first_time
 
@@ -313,13 +398,30 @@ def set_setting(key, value):
             (key, str(value)),
         )
     conn.close()
+    _cache.clear()
 
 
 def tourist_tax_rate():
+    if "tax_rate" not in _cache:
+        try:
+            _cache["tax_rate"] = float(get_setting("tourist_tax_rate", "2.93"))
+        except (TypeError, ValueError):
+            _cache["tax_rate"] = 2.93
+    return _cache["tax_rate"]
+
+
+def roll_year_if_needed():
+    """Au changement d'année, fait suivre "Année de suivi" une seule fois (la
+    réception peut ensuite revenir à l'année précédente dans Paramètres)."""
+    current = datetime.now().year
+    if get_setting("year_rolled_to") == str(current):
+        return
     try:
-        return float(get_setting("tourist_tax_rate", "2.93"))
+        if int(get_setting("year", str(current))) < current:
+            set_setting("year", current)
     except (TypeError, ValueError):
-        return 2.93
+        set_setting("year", current)
+    set_setting("year_rolled_to", current)
 
 
 # ---------------------------------------------------------------- channels
@@ -330,34 +432,48 @@ def list_channels():
     return rows
 
 
-def channel_commission(name):
-    conn = connect()
-    row = conn.execute("SELECT commission_pct FROM channels WHERE name=?", (name,)).fetchone()
-    conn.close()
-    return row["commission_pct"] if row else 0.0
-
-
 def channel_is_owner_free(name):
-    """Vrai si ce canal désigne une occupation gracieuse par le
-    propriétaire (prix et commission forcés à 0, pas de facture — voir
-    calculations.short_stay_totals)."""
+    """Vrai si ce canal désigne un invité de la direction : rien à payer, ni
+    hébergement ni taxe, pas de facture (voir calculations.short_stay_totals)."""
     if not name:
         return False
-    conn = connect()
-    row = conn.execute("SELECT is_owner_free FROM channels WHERE name=?", (name,)).fetchone()
-    conn.close()
-    return bool(row["is_owner_free"]) if row else False
+    if "owner_free" not in _cache:
+        _cache["owner_free"] = {c["name"] for c in list_channels() if c["is_owner_free"]}
+    return name in _cache["owner_free"]
 
 
-def upsert_channel(name, commission_pct, sort_order=0, is_owner_free=False):
+def channel_is_fixed_total(name):
+    """Vrai si le client de ce canal paie seulement un montant convenu, taxe
+    de séjour comprise."""
+    if not name:
+        return False
+    if "fixed_total" not in _cache:
+        _cache["fixed_total"] = {c["name"] for c in list_channels() if c["is_fixed_total"]}
+    return name in _cache["fixed_total"]
+
+
+# La colonne channels.commission_pct n'est plus utilisée (la réception saisit
+# directement le montant reçu de la plateforme). Elle est conservée telle
+# quelle pour que l'ancienne version du programme puisse encore ouvrir la base.
+def upsert_channel(name, is_owner_free=False, is_fixed_total=False):
     conn = connect()
     with conn:
         conn.execute(
-            "INSERT INTO channels(name, commission_pct, sort_order, is_owner_free) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(name) DO UPDATE SET commission_pct=excluded.commission_pct, is_owner_free=excluded.is_owner_free",
-            (name, commission_pct, sort_order, 1 if is_owner_free else 0),
+            "INSERT INTO channels(name, is_owner_free, is_fixed_total) VALUES (?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET is_owner_free=excluded.is_owner_free, "
+            "is_fixed_total=excluded.is_fixed_total",
+            (name, 1 if is_owner_free else 0, 1 if is_fixed_total else 0),
         )
     conn.close()
+    _cache.clear()
+
+
+def add_channel_if_missing(name, sort_order=0):
+    conn = connect()
+    with conn:
+        conn.execute("INSERT OR IGNORE INTO channels(name, sort_order) VALUES (?, ?)", (name, sort_order))
+    conn.close()
+    _cache.clear()
 
 
 def delete_channel(name):
@@ -365,6 +481,7 @@ def delete_channel(name):
     with conn:
         conn.execute("DELETE FROM channels WHERE name=?", (name,))
     conn.close()
+    _cache.clear()
 
 
 def channel_usage_count(name):
@@ -409,13 +526,47 @@ def status_color(code):
 
 # -------------------------------------------------------------------- rooms
 def list_rooms():
+    """Logements loués aux clients. Les chambres du personnel n'en font pas
+    partie (occupation, réservations, rapports) : voir list_staff_rooms."""
     # Tri "naturel" : par longueur puis alphabétique, pour que des numéros
     # purement numériques de longueurs différentes s'ordonnent bien
     # (9, 10, 100 plutôt que 10, 100, 9 avec un tri alphabétique strict).
     conn = connect()
-    rows = conn.execute("SELECT * FROM rooms ORDER BY length(room_no), room_no").fetchall()
+    rows = conn.execute("SELECT * FROM rooms WHERE is_staff=0 ORDER BY length(room_no), room_no").fetchall()
     conn.close()
     return rows
+
+
+def list_staff_rooms():
+    conn = connect()
+    rows = conn.execute("SELECT * FROM rooms WHERE is_staff=1 ORDER BY length(room_no), room_no").fetchall()
+    conn.close()
+    return rows
+
+
+def is_staff_room(room_no):
+    room = get_room(room_no) if room_no else None
+    return bool(room and room["is_staff"])
+
+
+def set_room_staff(room_no, is_staff):
+    conn = connect()
+    with conn:
+        conn.execute("UPDATE rooms SET is_staff=? WHERE room_no=?", (1 if is_staff else 0, room_no))
+    conn.close()
+
+
+def room_has_active_stays(room_no):
+    """Une réservation non annulée et non terminée, ou une convention active,
+    concerne-t-elle ce logement ?"""
+    conn = connect()
+    row = conn.execute(
+        "SELECT EXISTS(SELECT 1 FROM short_stays WHERE room_no=? AND cancelled=0 AND departure>=?) "
+        "OR EXISTS(SELECT 1 FROM long_stays WHERE room_no=? AND active=1)",
+        (room_no, datetime.now().strftime("%Y-%m-%d"), room_no),
+    ).fetchone()
+    conn.close()
+    return bool(row[0])
 
 
 def get_room(room_no):
@@ -459,9 +610,13 @@ def delete_room(room_no):
 
 
 # -------------------------------------------------------------- short stays
-def list_short_stays(search=None, date_from=None, date_to=None):
+def list_short_stays(search=None, date_from=None, date_to=None, include_cancelled=False):
+    """Les réservations annulées sont exclues par défaut, pour ne jamais
+    compter dans l'occupation, la taxe ou le registre par oubli."""
     conn = connect()
     q = "SELECT * FROM short_stays WHERE 1=1"
+    if not include_cancelled:
+        q += " AND cancelled=0"
     params = []
     if search:
         q += " AND (client LIKE ? OR room_no LIKE ? OR reservation_no LIKE ? OR phone LIKE ?)"
@@ -538,7 +693,35 @@ def find_short_stay(reservation_no, room_no, client, arrival, departure):
     return row["id"] if row else None
 
 
+def cancel_short_stay(id_, cancelled_at, reason, kept_amount):
+    """Marque la réservation annulée. Les montants d'origine ne sont pas
+    modifiés, pour pouvoir la rétablir à l'identique."""
+    conn = connect()
+    with conn:
+        conn.execute(
+            "UPDATE short_stays SET cancelled=1, cancelled_at=?, cancel_reason=?, cancel_kept_amount=?, "
+            "updated_at=? WHERE id=?",
+            (cancelled_at, reason, kept_amount, now_iso(), id_),
+        )
+    conn.close()
+
+
+def restore_short_stay(id_):
+    conn = connect()
+    with conn:
+        conn.execute(
+            "UPDATE short_stays SET cancelled=0, cancelled_at=NULL, cancel_reason=NULL, cancel_kept_amount=0, "
+            "updated_at=? WHERE id=?", (now_iso(), id_),
+        )
+    conn.close()
+
+
 def delete_short_stay(id_):
+    """Refuse si une facture a été émise : la supprimer laisserait un trou (ou
+    un doublon) dans la numérotation, qui doit rester continue."""
+    invoice = get_invoice_for_stay(id_)
+    if invoice:
+        raise ValueError(f"La facture {invoice['invoice_no']} a été émise pour cette réservation.")
     conn = connect()
     with conn:
         conn.execute("DELETE FROM short_stays WHERE id=?", (id_,))
@@ -551,7 +734,7 @@ def overlapping_short_stays(room_no, arrival, departure, exclude_id=None):
     if not room_no:
         return []
     conn = connect()
-    q = "SELECT * FROM short_stays WHERE room_no=? AND arrival < ? AND departure > ?"
+    q = "SELECT * FROM short_stays WHERE cancelled=0 AND room_no=? AND arrival < ? AND departure > ?"
     params = [room_no, departure, arrival]
     if exclude_id is not None:
         q += " AND id != ?"
@@ -732,6 +915,16 @@ def add_handover_note(author, text):
     conn.close()
 
 
+def update_handover_note(id_, author, text):
+    conn = connect()
+    with conn:
+        conn.execute(
+            "UPDATE handover_notes SET author=?, text=?, edited_at=? WHERE id=?",
+            ((author or "").strip() or None, text.strip(), now_iso(), id_),
+        )
+    conn.close()
+
+
 def delete_handover_note(id_):
     conn = connect()
     with conn:
@@ -821,7 +1014,7 @@ def find_repeat_guest(phone, email, exclude_id=None):
     if email:
         conditions.append("(client_email=? AND client_email != '')")
         params.append(email)
-    q = f"SELECT id, arrival FROM short_stays WHERE ({' OR '.join(conditions)})"
+    q = f"SELECT id, arrival FROM short_stays WHERE cancelled=0 AND ({' OR '.join(conditions)})"
     if exclude_id is not None:
         q += " AND id != ?"
         params.append(exclude_id)
@@ -909,10 +1102,10 @@ def maybe_auto_backup(keep=30):
     try:
         os.makedirs(folder, exist_ok=True)
         dest = os.path.join(folder, f"arcantis_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db")
-        shutil.copy2(db_path(), dest)
+        _copy_database(dest)
         set_setting("last_auto_backup", today)
         backups = sorted(
-            f for f in os.listdir(folder) if f.startswith("arcantis_") and f.endswith(".db")
+            f for f in os.listdir(folder) if re.match(r"arcantis_\d{8}_\d{6}\.db$", f)
         )
         for old in backups[:-keep]:
             try:
@@ -920,5 +1113,36 @@ def maybe_auto_backup(keep=30):
             except OSError:
                 pass
         return dest
-    except OSError:
+    except (OSError, sqlite3.Error):
         return None
+
+
+def manual_backup(dest):
+    if os.path.abspath(dest) == os.path.abspath(db_path()):
+        raise ValueError("Choisissez un autre fichier que la base en cours d'utilisation.")
+    return _copy_database(dest)
+
+
+def restore_database(source):
+    """Remplace la base actuelle par une sauvegarde, après avoir vérifié
+    celle-ci et mis la base actuelle à l'abri. Retourne le chemin de cette
+    copie de sécurité."""
+    if os.path.abspath(source) == os.path.abspath(db_path()):
+        raise ValueError("Ce fichier est déjà la base en cours d'utilisation.")
+    src = sqlite3.connect(Path(source).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        if src.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise ValueError("Cette sauvegarde est endommagée.")
+        tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"rooms", "short_stays", "long_stays", "settings"} <= tables:
+            raise ValueError("Ce fichier n'est pas une sauvegarde d'Arcantis Gestion.")
+        safety = safety_copy("AVANT-RESTAURATION")
+        dst = connect()
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    init_db()  # la sauvegarde peut venir d'une version antérieure
+    return safety

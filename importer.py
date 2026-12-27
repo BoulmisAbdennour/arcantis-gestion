@@ -65,6 +65,7 @@ def find_row_by_label(ws, label, col=2, max_row=60):
 def import_workbook(path, progress=None):
     """Importe tout ce qu'il peut depuis le classeur. Retourne un résumé texte."""
     wb = openpyxl.load_workbook(path, data_only=True)
+    db.safety_copy("AVANT-IMPORT")  # l'import remplace l'état des chambres et les montants
     summary = []
 
     def report(msg):
@@ -89,8 +90,7 @@ def import_workbook(path, progress=None):
             rr = r + 1
             while _norm(ws.cell(row=rr, column=2).value):
                 name = _norm(ws.cell(row=rr, column=2).value)
-                pct = _num(ws.cell(row=rr, column=3).value)
-                db.upsert_channel(name, pct, rr - r)
+                db.add_channel_if_missing(name, rr - r)
                 rr += 1
         report("Paramètres importés (taxe de séjour, canaux).")
 
@@ -219,6 +219,10 @@ def import_workbook(path, progress=None):
                 existing_id = db.find_short_stay(
                     data["reservation_no"], data["room_no"], data["client"], data["arrival"], data["departure"]
                 )
+                if existing_id is not None:
+                    # Les champs absents du classeur (email, pièce d'identité,
+                    # montant forcé...) ne doivent pas être effacés.
+                    data = {**dict(db.get_short_stay(existing_id)), **data}
                 db.save_short_stay(data, id_=existing_id)
                 n_imported += 1
         report(f"{n_imported} réservation(s) courts séjours importée(s) (les réservations déjà "
@@ -281,6 +285,8 @@ def import_workbook(path, progress=None):
                     or "Importé depuis le classeur Excel - à compléter si besoin.",
                 }
                 existing_id = db.find_long_stay(data["convention_no"], data["room_no"], data["occupant"], data["arrival"])
+                if existing_id is not None:
+                    data["active"] = db.get_long_stay(existing_id)["active"]
                 new_id = db.save_long_stay(data, id_=existing_id)
                 for c, month in month_cols.items():
                     amount = _num(ws.cell(row=r, column=c).value)
