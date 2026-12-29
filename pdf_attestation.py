@@ -106,7 +106,8 @@ def export_accommodation_attestation(path, long_stay_id):
     if stay["active"]:
         rows.append(["Situation actuelle", "Hébergement en cours à la date de ce document"])
     else:
-        end_txt = calc.fmt_date(stay["end_date"]) if stay["end_date"] else today_txt
+        end = stay["departure"] or stay["end_date"]
+        end_txt = calc.fmt_date(end) if end else today_txt
         rows.append(["Situation actuelle", f"Hébergement terminé le {end_txt}"])
     table = Table(rows, colWidths=[65 * mm, 105 * mm])
     table.setStyle(TableStyle([

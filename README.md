@@ -1,6 +1,6 @@
 # Arcantis Gestion
 
-**Logiciel de gestion hôtelière de bureau, 100 % local, conçu pour une résidence de 42 logements.**
+**Logiciel de gestion hôtelière de bureau, 100 % local, conçu pour une résidence de 42 à 138 logements sur 7 étages.**
 
 ![Platform](https://img.shields.io/badge/plateforme-Windows-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/python-3.8%2B-4F46E5?style=flat-square&logo=python&logoColor=white)
@@ -45,9 +45,13 @@ généraliste qui ne les gère qu'à moitié.
 
 ### Exploitation quotidienne
 - **Tableau de bord** : taux d'occupation, arrivées/départs du jour, taxe de séjour due, chiffre d'affaires.
-- **Chambres** : état des 42 logements en un clic (libre et propre, libre et sale, occupée, réservée,
-  option, hors service), liste de ménage imprimable avec les arrivées du jour en priorité, et chambre du
-  personnel suivie à part (ménage uniquement, jamais louée).
+- **Chambres** : état de chaque logement (libre et propre, libre et sale, occupée, réservée, option, hors
+  service), mis à jour automatiquement d'après les réservations ; chambre du personnel suivie à part.
+- **Plan des étages** : choix de la chambre d'une réservation étage par étage, avec sa disponibilité sur les
+  dates demandées.
+- **Étages en travaux** : les chambres d'un étage rénové s'ouvrent à la vente en une fois.
+- **Ménage** : feuille à cocher et à signer par la femme de chambre, arrivées du jour en priorité, puis saisie
+  groupée des chambres terminées.
 - **Courts séjours** : réservations avec calcul automatique du montant dû et de la taxe de séjour ;
   annulations conservées avec date, motif et montant gardé ; détection des chevauchements de réservation et des clients fidèles.
 - **Longs séjours** : conventions d'hébergement longue durée avec suivi des loyers encaissés mois par mois.
@@ -73,8 +77,11 @@ généraliste qui ne les gère qu'à moitié.
   période.
 - **Utilisateurs et journal d'activité** : comptes facultatifs (nom + code PIN) pour savoir qui a modifié
   un prix ou supprimé une réservation.
+- **Copie automatique hors du PC** (clé USB, autre disque) à l'ouverture et à la fermeture du programme.
 - **Sauvegarde automatique quotidienne** de la base, en plus de la sauvegarde manuelle, avec restauration
   depuis le programme et copie de sécurité avant chaque mise à jour.
+- **Grands volumes** : listes chargées par parties et base indexée, vérifiées avec 150 000 réservations (3 ans à 138
+  chambres pleines).
 - **Export de rapports** (PDF et/ou Excel) avec choix du contenu et de la période.
 
 ## Captures d'écran
@@ -85,6 +92,8 @@ Toutes les données affichées ci-dessous sont fictives (générées pour la dé
 |---|---|
 | ![Chambres](docs/screenshots/02-chambres.png) **Chambres** | ![Courts séjours](docs/screenshots/03-courts-sejours.png) **Courts séjours** |
 | ![Longs séjours](docs/screenshots/04-longs-sejours.png) **Longs séjours** | ![Récapitulatifs](docs/screenshots/05-recapitulatifs.png) **Récapitulatifs & graphiques** |
+| ![Plan des étages](docs/screenshots/09-plan-etages.png) **Plan des étages** | ![Étages en travaux](docs/screenshots/10-ouvrir-etage.png) **Ouvrir un étage** |
+| ![Feuille de ménage](docs/screenshots/13-feuille-menage.png) **Feuille de ménage** | ![Retour du ménage](docs/screenshots/12-menage-fait.png) **Chambres faites** |
 | ![Facturation](docs/screenshots/06-facturation.png) **Paramètres de facturation** | ![Grille tarifaire](docs/screenshots/07-grille-tarifaire.png) **Grille tarifaire** |
 
 <p align="center">
@@ -104,7 +113,7 @@ Aucune connaissance en informatique n'est requise :
    n'est requise pour l'utiliser.
 
 Le guide d'utilisation complet, pensé pour une équipe de réception sans compétence technique, est dans
-[`LISEZMOI.txt`](LISEZMOI.txt).
+[`LISEZMOI.txt`](LISEZMOI.txt). Le guide illustré en PDF se construit avec `python docs/make_guide.py`.
 
 ## Développement
 
@@ -137,6 +146,7 @@ Deux options, toutes les deux basées sur [PyInstaller](https://pyinstaller.org/
 pms/
 ├── app.py                 # Point d'entrée, fenêtre principale, menu
 ├── db.py                  # Schéma SQLite et toutes les fonctions CRUD
+├── floors.py              # Étages, chambres prévues dans les étages en travaux
 ├── calculations.py        # Calculs métier (taxe de séjour, soldes, recaps)
 ├── session.py             # Identité de l'utilisateur connecté (facultatif)
 ├── ui_*.py                # Un module par onglet / composant d'interface
@@ -145,7 +155,7 @@ pms/
 ├── importer.py             # Import depuis un classeur Excel existant
 ├── tests/                  # Tests automatiques (python -m unittest discover tests)
 ├── assets/                 # Icônes de l'application
-├── docs/screenshots/       # Captures d'écran utilisées dans ce README
+├── docs/                   # Guide PDF (make_guide.py) et captures d'écran
 └── .github/workflows/      # Construction automatique de l'exécutable
 ```
 

@@ -1,5 +1,6 @@
 """Export de la base vers un classeur Excel (sauvegarde / comptabilité)."""
 import openpyxl
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Font
 
 import calculations as calc
@@ -7,9 +8,10 @@ import db
 
 
 def _header(ws, labels):
-    ws.append(labels)
-    for cell in ws[1]:
+    cells = [WriteOnlyCell(ws, value=label) for label in labels]
+    for cell in cells:
         cell.font = Font(bold=True)
+    ws.append(cells)
 
 
 ALL_SECTIONS = ("rooms", "short_stays", "long_stays", "monthly_recap")
@@ -20,15 +22,16 @@ def export_workbook(path, sections=None, date_from=None, date_to=None):
     date_from/date_to (ISO AAAA-MM-JJ) : limite la feuille "Courts séjours"
     à cette période (le récap mensuel reste annuel)."""
     sections = set(sections) if sections else set(ALL_SECTIONS)
-    wb = openpyxl.Workbook()
-    wb.remove(wb.active)
+    # write_only : les lignes partent sur le disque au fur et à mesure, pour
+    # pouvoir exporter plusieurs années sans saturer la mémoire.
+    wb = openpyxl.Workbook(write_only=True)
 
     # ---- Chambres ---------------------------------------------------
     if "rooms" in sections:
         ws = wb.create_sheet("Chambres")
-        _header(ws, ["N° logement", "Type", "Surface (m²)", "État", "Occupant / client", "Commentaire", "Mis à jour"])
+        _header(ws, ["N° logement", "Type", "Surface (m²)", "État", "Occupant / client", "Commentaire", "Mis à jour", "PMR"])
         for r in db.list_rooms():
-            ws.append([r["room_no"], r["type"], r["surface_m2"], r["status"], r["occupant"], r["comment"], r["status_updated"]])
+            ws.append([r["room_no"], r["type"], r["surface_m2"], r["status"], r["occupant"], r["comment"], r["status_updated"], "Oui" if r["pmr"] else ""])
 
     # ---- Courts séjours -----------------------------------------------
     if "short_stays" in sections:
@@ -61,7 +64,7 @@ def export_workbook(path, sections=None, date_from=None, date_to=None):
         for r in db.list_long_stays():
             ws.append([
                 r["convention_no"], r["room_no"], r["occupant"], r["channel"], r["arrival"], r["duration_months"],
-                r["end_date"], r["monthly_rent"], r["monthly_charges"], calc.long_stay_total_monthly(r),
+                r["departure"] or r["end_date"], r["monthly_rent"], r["monthly_charges"], calc.long_stay_total_monthly(r),
                 r["payment_mode"], "En cours" if r["active"] else "Terminé", r["notes"],
             ])
 
@@ -70,9 +73,7 @@ def export_workbook(path, sections=None, date_from=None, date_to=None):
         ws = wb.create_sheet("Récap mensuel")
         _header(ws, ["Mois", "Réservations", "Nuitées", "CA hébergement (€)", "Taxe due (€)", "Taxe encaissée (€)", "Hébergement encaissé (€)", "Annulations", "Conservé sur annulations (€)"])
         year = int(db.get_setting("year", "2026"))
-        short_stays = db.list_short_stays(include_cancelled=True)
-        for month in range(1, 13):
-            m = calc.monthly_recap(year, month, short_stays)
+        for m in calc.yearly_recap(year):
             ws.append([m["month"], m["reservations"], m["nights"], m["revenue"], m["tax_due"], m["tax_collected"], m["accom_collected"],
                        m["cancellations"], m["cancel_kept"]])
 

@@ -6,7 +6,6 @@ longs séjours et le récapitulatif mensuel. Chaque page porte le nom de
 l'établissement, la pagination et la mention de l'auteur du programme.
 """
 from datetime import datetime
-from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
@@ -15,7 +14,7 @@ from reportlab.platypus import (
     SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak,
 )
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_RIGHT
+from reportlab.lib.enums import TA_LEFT
 
 import calculations as calc
 import db
@@ -42,6 +41,7 @@ SECTION_LABELS = {
 
 PAGE_SIZE = landscape(A4)
 MARGIN = 16 * mm
+ROWS_PER_PAGE = 24
 
 
 def _styles():
@@ -54,14 +54,12 @@ def _styles():
                            fontSize=13, textColor=NAVY, spaceBefore=14, spaceAfter=6))
     ss.add(ParagraphStyle("ArcCell", parent=ss["Normal"], fontName="Helvetica", fontSize=8, leading=10))
     ss.add(ParagraphStyle("ArcCellBold", parent=ss["Normal"], fontName="Helvetica-Bold", fontSize=8, leading=10))
-    ss.add(ParagraphStyle("ArcStaff", parent=ss["Normal"], fontName="Helvetica", fontSize=11, leading=14))
-    ss.add(ParagraphStyle("ArcUrgent", parent=ss["ArcStaff"], fontName="Helvetica-Bold", textColor=DANGER))
     return ss
 
 
-def _on_page(canvas, doc, hotel_name, page_size=None):
+def _on_page(canvas, doc, hotel_name):
     canvas.saveState()
-    w, h = page_size or PAGE_SIZE
+    w, h = PAGE_SIZE
     # Bandeau d'en-tête
     canvas.setFillColor(NAVY)
     canvas.rect(0, h - 14 * mm, w, 14 * mm, stroke=0, fill=1)
@@ -128,9 +126,9 @@ def export_pdf(path, sections=None, date_from=None, date_to=None):
     story = []
 
     rooms = db.list_rooms()
-    short_stays_all = db.list_short_stays(include_cancelled=True)
-    short_stays = db.list_short_stays(date_from=date_from, date_to=date_to, include_cancelled=True)
-    n_active = sum(1 for r in short_stays_all if not r["cancelled"])
+    short_stays = db.list_short_stays(date_from=date_from, date_to=date_to, include_cancelled=True) \
+        if "short_stays" in sections else []
+    n_active = db.count_short_stays()
     long_stays = db.list_long_stays()
     snap = calc.occupancy_snapshot(rooms)
 
@@ -194,7 +192,8 @@ def export_pdf(path, sections=None, date_from=None, date_to=None):
         if date_from or date_to:
             story.append(Paragraph(f"Période : {period_txt}", ss["ArcSubtitle"]))
             story.append(Spacer(1, 2 * mm))
-        ss_rows = [["Arrivée", "Départ", "Nuits", "Logement", "Client", "Canal", "Montant", "Taxe", "Encaissé", "Reste dû", "Statut"]]
+        ss_head = ["Arrivée", "Départ", "Nuits", "Logement", "Client", "Canal", "Montant", "Taxe", "Encaissé", "Reste dû", "Statut"]
+        ss_rows, statuses = [], []
         tot_amount = tot_tax = tot_collected = tot_due = 0.0
         owner_nights = 0
         for r in short_stays:
@@ -205,6 +204,7 @@ def export_pdf(path, sections=None, date_from=None, date_to=None):
             tot_due += t["balance_due"]
             if t["is_owner_free"] and not r["cancelled"]:
                 owner_nights += t["nights"]
+            statuses.append(t["status"])
             ss_rows.append([
                 calc.fmt_date(r["arrival"]), calc.fmt_date(r["departure"]), str(t["nights"]),
                 r["room_no"], r["client"] or "", r["channel"] or "",
@@ -213,16 +213,21 @@ def export_pdf(path, sections=None, date_from=None, date_to=None):
             ])
         ss_rows.append(["", "", "", "", "", "TOTAL",
                          uc.euros(tot_amount), uc.euros(tot_tax), uc.euros(tot_collected), uc.euros(tot_due), ""])
-        ss_table = _table(ss_rows, [20 * mm, 20 * mm, 14 * mm, 20 * mm, 38 * mm, 28 * mm, 24 * mm, 20 * mm, 24 * mm, 22 * mm, 30 * mm],
-                           align={2: "CENTER", 6: "RIGHT", 7: "RIGHT", 8: "RIGHT", 9: "RIGHT"})
-        last = len(ss_rows) - 1
-        extra_style = [("FONTNAME", (0, last), (-1, last), "Helvetica-Bold"), ("LINEABOVE", (0, last), (-1, last), 1, NAVY)]
-        for i, r in enumerate(short_stays, start=1):
-            t = calc.short_stay_totals(r)
-            extra_style.append(("TEXTCOLOR", (10, i), (10, i), _status_color(t["status"])))
-            extra_style.append(("FONTNAME", (10, i), (10, i), "Helvetica-Bold"))
-        ss_table.setStyle(TableStyle(extra_style))
-        story.append(ss_table)
+        # Un tableau par page : reportlab ralentit énormément sur un tableau de
+        # plusieurs milliers de lignes.
+        for start in range(0, len(ss_rows), ROWS_PER_PAGE):
+            chunk = ss_rows[start:start + ROWS_PER_PAGE]
+            ss_table = _table([ss_head] + chunk, [20 * mm, 20 * mm, 14 * mm, 20 * mm, 38 * mm, 28 * mm, 24 * mm, 20 * mm, 24 * mm, 22 * mm, 30 * mm],
+                              align={2: "CENTER", 6: "RIGHT", 7: "RIGHT", 8: "RIGHT", 9: "RIGHT"})
+            extra_style = [("FONTNAME", (10, 1), (10, -1), "Helvetica-Bold")]
+            for i, status in enumerate(statuses[start:start + ROWS_PER_PAGE], start=1):
+                extra_style.append(("TEXTCOLOR", (10, i), (10, i), _status_color(status)))
+            if start + ROWS_PER_PAGE >= len(ss_rows):
+                extra_style += [("FONTNAME", (0, -1), (-1, -1), "Helvetica-Bold"), ("LINEABOVE", (0, -1), (-1, -1), 1, NAVY)]
+            ss_table.setStyle(TableStyle(extra_style))
+            if start:
+                story.append(PageBreak())
+            story.append(ss_table)
         if owner_nights:
             story.append(Spacer(1, 3 * mm))
             story.append(Paragraph(
@@ -250,8 +255,7 @@ def export_pdf(path, sections=None, date_from=None, date_to=None):
         story.append(Paragraph(f"Récapitulatif mensuel {year}", ss["ArcSection"]))
         rec_rows = [["Mois", "Réservations", "Nuitées", "CA hébergement", "Taxe due", "Taxe encaissée", "Hébergement encaissé", "Annul.", "Conservé sur annul."]]
         ann_res = ann_nights = ann_rev = ann_tax_due = ann_tax_col = ann_accom_col = ann_cancel = ann_kept = 0
-        for month in range(1, 13):
-            m = calc.monthly_recap(year, month, short_stays_all)
+        for m in calc.yearly_recap(year):
             ann_res += m["reservations"]
             ann_nights += m["nights"]
             ann_rev += m["revenue"]
@@ -284,94 +288,4 @@ def export_pdf(path, sections=None, date_from=None, date_to=None):
         title=f"Rapport {hotel_name}", author=uc.APP_AUTHOR,
     )
     on_page = lambda canvas, d: _on_page(canvas, d, hotel_name)
-    doc.build(story, onFirstPage=on_page, onLaterPages=on_page)
-
-
-HOUSEKEEPING_PAGE_SIZE = A4
-
-
-def export_housekeeping(path, ref_date=None):
-    """Liste de ménage : uniquement les logements 'Libre et sale', avec,
-    le cas échéant, l'arrivée prévue le jour même (turnover à nettoyer en
-    priorité avant l'arrivée du client), et la situation de la chambre du
-    personnel, toujours indiquée même s'il n'y a rien à y faire."""
-    calc.sync_all_rooms_occupancy()
-    hotel_name = db.get_setting("hotel_name", db.APP_NAME)
-    ref = calc.parse_date(ref_date) if isinstance(ref_date, str) else (ref_date or datetime.now().date())
-    ss = _styles()
-    story = []
-
-    rooms = [r for r in db.list_rooms() if r["status"] == "Libre et sale"]
-    rooms.sort(key=lambda r: r["room_no"])
-    short_stays = db.list_short_stays()
-    long_stays = db.list_long_stays()
-
-    def arrival_today(room_no):
-        for s in short_stays:
-            if s["room_no"] == room_no and calc.parse_date(s["arrival"]) == ref:
-                return s["client"] or "Client", s["channel"] or ""
-        for l in long_stays:
-            if l["room_no"] == room_no and calc.parse_date(l["arrival"]) == ref:
-                return l["occupant"] or "Locataire", "Longue durée"
-        return None, None
-
-    story.append(Paragraph(hotel_name, ss["ArcTitle"]))
-    story.append(Paragraph(f"Liste de ménage — {calc.fmt_date(ref)}", ss["ArcSubtitle"]))
-    story.append(Spacer(1, 8 * mm))
-
-    if not rooms:
-        story.append(Paragraph("Aucun logement « Libre et sale » actuellement.", ss["Normal"]))
-    else:
-        rows = [["Logement", "Type", "Commentaire", "Arrivée aujourd'hui"]]
-        urgent_lines = []
-        for r in rooms:
-            client, channel = arrival_today(r["room_no"])
-            if client:
-                arrival_text = f"OUI — {client}" + (f" ({channel})" if channel else "")
-            else:
-                arrival_text = ""
-            style = ss["ArcUrgent"] if client else ss["ArcStaff"]
-            rows.append([r["room_no"], r["type"], Paragraph(escape(r["comment"] or ""), ss["ArcStaff"]),
-                         Paragraph(escape(arrival_text), style)])
-            if client:
-                urgent_lines.append(len(rows) - 1)
-
-        table = _table(rows, [30 * mm, 22 * mm, 68 * mm, 56 * mm], align={0: "CENTER", 1: "CENTER"})
-        extra = [("FONTSIZE", (0, 0), (-1, -1), 11), ("TOPPADDING", (0, 0), (-1, -1), 7),
-                 ("BOTTOMPADDING", (0, 0), (-1, -1), 7)]
-        for i in urgent_lines:
-            extra.append(("TEXTCOLOR", (3, i), (3, i), DANGER))
-            extra.append(("FONTNAME", (3, i), (3, i), "Helvetica-Bold"))
-            extra.append(("BACKGROUND", (0, i), (-1, i), colors.HexColor(uc.COLOR_DANGER_BG)))
-        table.setStyle(TableStyle(extra))
-        story.append(table)
-        story.append(Spacer(1, 6 * mm))
-        story.append(Paragraph(
-            f"{len(rooms)} logement(s) à nettoyer, dont {len(urgent_lines)} avec une arrivée prévue aujourd'hui "
-            "(à traiter en priorité).",
-            ss["ArcSubtitle"],
-        ))
-
-    staff_rooms = db.list_staff_rooms()
-    if staff_rooms:
-        story.append(Paragraph("Chambre du personnel", ss["ArcSection"]))
-        data = [["Chambre", "Situation", "Commentaire"]]
-        for r in staff_rooms:
-            data.append([r["room_no"], Paragraph(escape(calc.staff_room_text(r)), ss["ArcStaff"]),
-                         Paragraph(escape(r["comment"] or ""), ss["ArcStaff"])])
-        t = _table(data, [30 * mm, 90 * mm, 56 * mm], align={0: "CENTER"}, zebra=False)
-        extra = [("FONTSIZE", (0, 0), (-1, -1), 11), ("TOPPADDING", (0, 0), (-1, -1), 7),
-                 ("BOTTOMPADDING", (0, 0), (-1, -1), 7)]
-        for i, r in enumerate(staff_rooms, start=1):
-            if r["status"] == "Libre et sale":
-                extra.append(("BACKGROUND", (0, i), (-1, i), colors.HexColor(uc.COLOR_WARN_BG)))
-        t.setStyle(TableStyle(extra))
-        story.append(t)
-
-    doc = SimpleDocTemplate(
-        path, pagesize=HOUSEKEEPING_PAGE_SIZE,
-        leftMargin=MARGIN, rightMargin=MARGIN, topMargin=20 * mm, bottomMargin=16 * mm,
-        title=f"Liste de ménage {hotel_name}", author=uc.APP_AUTHOR,
-    )
-    on_page = lambda canvas, d: _on_page(canvas, d, hotel_name, page_size=HOUSEKEEPING_PAGE_SIZE)
     doc.build(story, onFirstPage=on_page, onLaterPages=on_page)

@@ -1,7 +1,6 @@
 """Onglet 'Accueil' : indicateurs du jour."""
 import tkinter as tk
 from tkinter import ttk
-from datetime import date
 
 import calculations as calc
 import db
@@ -28,16 +27,16 @@ class DashboardFrame(ttk.Frame):
         ttk.Button(date_fr, text="Actualiser", command=self.refresh).pack(side="left")
 
         self.handover = ui_handover.HandoverFrame(self)
-        self.handover.pack(fill="x", padx=16, pady=(0, 16))
+        self.handover.pack(fill="x", padx=16, pady=(0, 6))
 
         self.kpi_frame = ttk.Frame(self)
         self.kpi_frame.pack(fill="x", padx=10, pady=8)
 
-        uc.section_title(self, "Logements par état").pack(anchor="w", padx=16, pady=(20, 8))
+        uc.section_title(self, "Logements par état").pack(anchor="w", padx=16, pady=(8, 6))
         self.status_frame = ttk.Frame(self)
         self.status_frame.pack(fill="x", padx=16)
 
-        uc.section_title(self, "Arrivées / départs du jour").pack(anchor="w", padx=16, pady=(24, 8))
+        uc.section_title(self, "Arrivées / départs du jour").pack(anchor="w", padx=16, pady=(10, 6))
         columns = ("type", "room", "client", "phone", "channel")
         headers = ["", "Logt", "Client", "Téléphone", "Canal"]
         self.tree = ttk.Treeview(self, columns=columns, show="headings", height=8, selectmode="none")
@@ -48,7 +47,7 @@ class DashboardFrame(ttk.Frame):
         self.tree.column("client", width=220)
         self.tree.column("phone", width=120)
         self.tree.column("channel", width=120)
-        self.tree.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        uc.pack_with_scrollbar(self.tree, padx=16, pady=(0, 10))
         self.tree.tag_configure("arrivee", foreground="#16a34a")
         self.tree.tag_configure("depart", foreground="#dc2626")
         uc.enable_row_hover(self.tree)
@@ -72,18 +71,18 @@ class DashboardFrame(ttk.Frame):
         ref_iso = self.date_field.get_iso()
         ref_date = calc.parse_date(ref_iso)
 
-        short_stays = db.list_short_stays()
+        short_stays = db.list_short_stays(date_from=ref_iso, date_to=ref_iso)
         long_stays = db.list_long_stays(active_only=True)
         rooms = db.list_rooms()
         occ = calc.occupancy_snapshot(rooms)
         recap = calc.daily_recap(ref_iso, short_stays)
 
         # Une convention sans date d'arrivée saisie est considérée "déjà en place"
-        # (comme dans le classeur d'origine), tant qu'elle reste active et sans date de fin dépassée.
+        # (comme dans le classeur d'origine), tant qu'elle reste active et que l'occupant n'est pas parti.
         occupied_long = sum(
             1 for ls in long_stays
             if (not ls["arrival"] or calc.parse_date(ls["arrival"]) <= ref_date)
-            and (not ls["end_date"] or calc.parse_date(ls["end_date"]) >= ref_date)
+            and (not ls["departure"] or calc.parse_date(ls["departure"]) > ref_date)
         )
 
         cards = [

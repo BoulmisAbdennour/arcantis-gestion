@@ -9,6 +9,7 @@ import traceback
 import tkinter as tk
 from tkinter import filedialog, ttk, messagebox
 from datetime import date, datetime
+from functools import lru_cache
 
 import db
 
@@ -47,7 +48,7 @@ COLOR_DANGER_BG = "#FFE4E6"
 COLOR_OWNER = "#9333EA"  # séjours propriétaire (gratuits) : violet, distinct du vert/orange/rouge d'encaissement
 COLOR_OWNER_BG = "#F3E8FF"
 
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 APP_AUTHOR = "Ing. Boulmis Abdennour"
 APP_GITHUB = "github.com/BoulmisAbdennour"
 APP_CREDIT = f"{db.APP_NAME} {APP_VERSION} — Powered by {APP_AUTHOR} ({APP_GITHUB})"
@@ -70,8 +71,11 @@ def pct(v):
 
 def parse_date_str(s):
     s = (s or "").strip()
-    if not s:
-        return None
+    return _parse_text(s) if s else None
+
+
+@lru_cache(maxsize=10000)
+def _parse_text(s):
     for fmt in ("%d/%m/%Y", "%Y-%m-%d"):
         try:
             return datetime.strptime(s, fmt).date()

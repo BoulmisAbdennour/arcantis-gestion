@@ -280,13 +280,14 @@ def import_workbook(path, progress=None):
                     "monthly_rent": _num(ws.cell(row=r, column=c_rent).value) if c_rent else 0,
                     "monthly_charges": _num(ws.cell(row=r, column=c_charges).value) if c_charges else 0,
                     "payment_mode": _norm(ws.cell(row=r, column=c_pay).value) if c_pay else "",
-                    "active": 1,
+                    "active": 0 if c_status and _is_ended(ws.cell(row=r, column=c_status).value) else 1,
                     "notes": (_norm(ws.cell(row=r, column=c_notes).value) if c_notes else "")
                     or "Importé depuis le classeur Excel - à compléter si besoin.",
                 }
                 existing_id = db.find_long_stay(data["convention_no"], data["room_no"], data["occupant"], data["arrival"])
                 if existing_id is not None:
-                    data["active"] = db.get_long_stay(existing_id)["active"]
+                    existing = db.get_long_stay(existing_id)
+                    data["active"], data["departure"] = existing["active"], existing["departure"]
                 new_id = db.save_long_stay(data, id_=existing_id)
                 for c, month in month_cols.items():
                     amount = _num(ws.cell(row=r, column=c).value)
@@ -297,6 +298,12 @@ def import_workbook(path, progress=None):
                "présentes sont mises à jour, jamais dupliquées).")
 
     return summary
+
+
+def _is_ended(raw):
+    """Statut d'une convention dans le classeur : terminée, résiliée..."""
+    s = _norm(raw).lower()
+    return s.startswith(("termin", "résili", "resili", "clôtur", "clotur", "clos", "fini", "parti", "inacti"))
 
 
 def _normalize_status(raw):

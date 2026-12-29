@@ -14,7 +14,12 @@ import calculations as calc
 import db
 import session
 import ui_common as uc
+from ui_room_picker import RoomPicker, room_summary
 
+
+# Lignes chargées par section ("Afficher plus" en ajoute autant) : la liste
+# reste rapide même avec plusieurs années de réservations.
+PAGE = 150
 
 WEEKDAYS = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"]
 
@@ -53,7 +58,11 @@ def confirm_and_delete(row):
 
 
 def overlap_text(conflicts):
+    """Réservations et conventions (longs séjours) en conflit, en clair."""
     return "\n".join(
+        f"- {c['occupant']} (long séjour, "
+        + (f"départ le {uc.iso_to_display(c['departure'])})" if c["departure"] else "sans date de départ)")
+        if "occupant" in c.keys() else
         f"- {c['client']} ({uc.iso_to_display(c['arrival'])} → {uc.iso_to_display(c['departure'])})"
         for c in conflicts
     )
@@ -64,7 +73,7 @@ class ShortStaysFrame(ttk.Frame):
         super().__init__(parent)
         self.on_data_changed = on_data_changed
         self._build()
-        self.refresh()
+        # Rempli à l'ouverture de l'onglet (voir App.refresh_current_tab).
 
     def _notify_changed(self):
         """Rafraîchit cet onglet ainsi que Chambres / Accueil, puisqu'une
@@ -78,6 +87,7 @@ class ShortStaysFrame(ttk.Frame):
         # Jour affiché en tête de liste ; None = toujours aujourd'hui, même si
         # le programme reste ouvert après minuit.
         self.day = None
+        self.limit = PAGE
         day_bar = uc.card(self)
         day_bar.pack(fill="x", padx=10, pady=(10, 0))
         ttk.Button(day_bar, text="‹ Veille", command=lambda: self._move_day(-1)).pack(side="left", padx=(8, 4), pady=6)
@@ -85,6 +95,11 @@ class ShortStaysFrame(ttk.Frame):
         self.day_label.pack(side="left")
         ttk.Button(day_bar, text="Lendemain ›", command=lambda: self._move_day(1)).pack(side="left", padx=4)
         ttk.Button(day_bar, text="Aujourd'hui", command=self._go_today).pack(side="left", padx=(4, 16))
+        ttk.Label(day_bar, text="Aller au :", background=uc.COLOR_CARD).pack(side="left")
+        self.v_goto = tk.StringVar()
+        goto = ttk.Entry(day_bar, textvariable=self.v_goto, width=11)
+        goto.pack(side="left", padx=(4, 16))
+        goto.bind("<Return>", lambda e: self._go_to())
         self.day_summary = tk.Label(day_bar, bg=uc.COLOR_CARD, fg=uc.COLOR_TEXT, font=uc.FONT_BOLD)
         self.day_summary.pack(side="left")
 
@@ -93,15 +108,16 @@ class ShortStaysFrame(ttk.Frame):
 
         ttk.Label(toolbar, text="Rechercher :").pack(side="left")
         self.search_var = tk.StringVar()
-        self.search_var.trace_add("write", lambda *a: self.refresh())
+        self._search_job = None
+        self.search_var.trace_add("write", lambda *a: self._search_later())
         ttk.Entry(toolbar, textvariable=self.search_var, width=22).pack(side="left", padx=(4, 16))
 
         ttk.Label(toolbar, text="Afficher :").pack(side="left")
         self.view_var = tk.StringVar(value="Toutes")
-        view = ttk.Combobox(toolbar, values=["Toutes", "Ce jour", "À venir", "Passées", "Annulées"], textvariable=self.view_var,
+        view = ttk.Combobox(toolbar, values=["Toutes", "Ce jour", "À venir", "Passées", "À encaisser", "Annulées"], textvariable=self.view_var,
                             width=10, state="readonly")
         view.pack(side="left", padx=(4, 0))
-        view.bind("<<ComboboxSelected>>", lambda e: self.refresh())
+        view.bind("<<ComboboxSelected>>", lambda e: self._reset_limit())
 
         uc.accent_button(toolbar, "Nouvelle réservation...", self._add, icon="btn_plus").pack(side="right")
         ttk.Button(toolbar, text="Registre de police...", command=self._police_register).pack(side="right", padx=(0, 8))
@@ -124,6 +140,8 @@ class ShortStaysFrame(ttk.Frame):
             self.tree.column(c, width=w, anchor="center" if c not in ("day", "client", "channel", "status") else "w")
         uc.pack_with_scrollbar(self.tree, padx=10, pady=(0, 4))
         self.tree.bind("<Double-1>", lambda e: self._edit_selected() if self._selected_id() else None)
+        self.tree.bind("<ButtonRelease-1>", self._on_click)
+        self.tree.tag_configure("more", foreground=uc.COLOR_PRIMARY, font=uc.FONT_BOLD)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._update_cancel_button())
         self.tree.tag_configure("solde", foreground=uc.COLOR_OK)
         self.tree.tag_configure("partiel", foreground=uc.COLOR_WARN)
@@ -139,10 +157,30 @@ class ShortStaysFrame(ttk.Frame):
         self.summary_var = tk.StringVar()
         ttk.Label(self, textvariable=self.summary_var, font=uc.FONT_BOLD).pack(anchor="w", padx=10, pady=(0, 10))
 
+    def _search_later(self):
+        """Attend la fin de la frappe plutôt que de chercher à chaque lettre."""
+        if self._search_job:
+            self.after_cancel(self._search_job)
+        self._search_job = self.after(250, self._search_now)
+
+    def _search_now(self):
+        self._search_job = None
+        self._reset_limit()
+
     def _move_day(self, delta):
         day = (self.day or date.today()) + timedelta(days=delta)
         self.day = None if day == date.today() else day
         self.refresh()
+        self.tree.yview_moveto(0)
+
+    def _go_to(self):
+        day = uc.parse_date_str(self.v_goto.get())
+        if day is None:
+            uc.warn("Courts séjours", "Date invalide (format JJ/MM/AAAA).")
+            return
+        self.v_goto.set("")
+        self.day = None if day == date.today() else day
+        self._reset_limit()
         self.tree.yview_moveto(0)
 
     def _go_today(self):
@@ -155,55 +193,49 @@ class ShortStaysFrame(ttk.Frame):
         scroll = self.tree.yview()[0]
         self.tree.delete(*self.tree.get_children())
         day = self.day or date.today()
+        iso = day.isoformat()
         is_today = day == date.today()
         search = self.search_var.get().strip() or None
         view = self.view_var.get()
 
-        groups = calc.group_stays_by_day(db.list_short_stays(search=search, include_cancelled=True), day)
+        day_rows, _ = db.short_stays_view("day", iso)
+        groups = calc.group_stays_by_day(day_rows, day)
         self.day_label.configure(
             text=("Aujourd'hui, " if is_today else "") + f"{WEEKDAYS[day.weekday()].lower() if is_today else WEEKDAYS[day.weekday()]} {calc.fmt_date(day)}")
         self.day_summary.configure(
             text=f"{len(groups['arrivals'])} arrivée(s)  ·  {len(groups['departures'])} départ(s)  ·  "
-                 f"{len(groups['present'])} déjà présent(s)" + ("  (recherche en cours)" if search else ""))
+                 f"{len(groups['present'])} déjà présent(s)")
 
-        day_rows = [(r, label) for key, label in
-                    (("arrivals", "Arrivée"), ("departures", "Départ"), ("present", "Présent")) for r in groups[key]]
-        sections = [
-            ("Ce jour", "today", ("AUJOURD'HUI" if is_today else "CE JOUR"), day_rows),
-            ("À venir", "upcoming", "À VENIR", [(r, "") for r in groups["upcoming"]]),
-            ("Passées", "past", "PASSÉES", [(r, "") for r in groups["past"]]),
-            ("Annulées", "cancelled", "ANNULÉES", [(r, "") for r in groups["cancelled"]]),
-        ]
-        n, n_cancelled, kept, total_due, total_balance = 0, 0, 0.0, 0.0, 0.0
-        for section_view, key, title, rows in sections:
-            if view not in ("Toutes", section_view) or (not rows and key != "today"):
-                continue
-            self.tree.insert("", "end", iid=f"group-{key}", tags=("group",),
-                             values=(title, f"{len(rows)} séjour(s)") + ("",) * 10)
-            for idx, (r, label) in enumerate(rows):
-                t = calc.short_stay_totals(r)
-                if r["cancelled"]:
-                    n_cancelled += 1
-                    kept += t["total_collected"]
-                    tag = "annulee"
-                else:
-                    n += 1
-                    total_due += t["total_due"]
-                    total_balance += t["balance_due"]
-                    if t["is_owner_free"]:
-                        tag = "owner"
-                    elif t["status"] == "Soldé":
-                        tag = "solde"
-                    else:
-                        tag = "partiel" if t["status"] == "Partiellement encaissé" else "du"
-                self._insert_row(r, t, label, (tag, "today" if key == "today" else "odd" if idx % 2 else "even"))
+        stats = {"n": 0, "cancelled": 0, "kept": 0.0, "due": 0.0, "balance": 0.0}
+        if view == "À encaisser":
+            rows = [r for r in db.list_unpaid_candidates(iso, search) if calc.short_stay_totals(r)["balance_due"] > 0.009]
+            self._insert_section("unpaid", "À ENCAISSER", [(r, "") for r in rows[:self.limit]], len(rows), stats)
+            if len(rows) > self.limit:  # les totaux portent sur tous, même non affichés
+                totals = [calc.short_stay_totals(r) for r in rows]
+                stats.update(n=len(rows), due=sum(t["total_due"] for t in totals),
+                             balance=sum(t["balance_due"] for t in totals))
+        else:
+            if search:
+                groups = calc.group_stays_by_day(db.short_stays_view("day", iso, search)[0], day)
+            if view in ("Toutes", "Ce jour"):
+                rows = [(r, label) for key, label in
+                        (("arrivals", "Arrivée"), ("departures", "Départ"), ("present", "Présent")) for r in groups[key]]
+                self._insert_section("today", "AUJOURD'HUI" if is_today else "CE JOUR", rows, len(rows), stats)
+            for name, key, title in (("À venir", "upcoming", "À VENIR"), ("Passées", "past", "PASSÉES"),
+                                     ("Annulées", "cancelled", "ANNULÉES")):
+                if view not in ("Toutes", name):
+                    continue
+                rows, total = db.short_stays_view(key, iso, search, limit=self.limit)
+                if rows:
+                    self._insert_section(key, title, [(r, "") for r in rows], total, stats)
 
         parts = []
         if view != "Annulées":
-            parts += [f"{n} réservation(s)", f"Total dû : {uc.euros(total_due)}",
-                      f"Reste à encaisser : {uc.euros(total_balance)}"]
-        if n_cancelled or view == "Annulées":
-            parts.append(f"{n_cancelled} annulée(s)" + (f" — {uc.euros(kept)} conservés" if kept else ""))
+            parts += [f"{stats['n']} réservation(s)", f"Total dû : {uc.euros(stats['due'])}",
+                      f"Reste à encaisser : {uc.euros(stats['balance'])}"]
+        if stats["cancelled"] or view == "Annulées":
+            parts.append(f"{stats['cancelled']} annulée(s)"
+                         + (f" — {uc.euros(stats['kept'])} conservés" if stats["kept"] else ""))
         self.summary_var.set("  ·  ".join(parts))
 
         kept_selection = [i for i in selected if self.tree.exists(i)]
@@ -211,6 +243,43 @@ class ShortStaysFrame(ttk.Frame):
             self.tree.selection_set(kept_selection)
         self.tree.yview_moveto(scroll)
         self._update_cancel_button()
+
+    def _insert_section(self, key, title, rows, total, stats):
+        count = f"{total} séjour(s)" if total == len(rows) else f"{len(rows)} sur {total}"
+        self.tree.insert("", "end", iid=f"group-{key}", tags=("group",), values=(title, count) + ("",) * 10)
+        for idx, (r, label) in enumerate(rows):
+            t = calc.short_stay_totals(r)
+            if r["cancelled"]:
+                stats["cancelled"] += 1
+                stats["kept"] += t["total_collected"]
+                tag = "annulee"
+            else:
+                stats["n"] += 1
+                stats["due"] += t["total_due"]
+                stats["balance"] += t["balance_due"]
+                if t["is_owner_free"]:
+                    tag = "owner"
+                elif t["status"] == "Soldé":
+                    tag = "solde"
+                else:
+                    tag = "partiel" if t["status"] == "Partiellement encaissé" else "du"
+            self._insert_row(r, t, label, (tag, "today" if key == "today" else "odd" if idx % 2 else "even"))
+        if total > len(rows):
+            self.tree.insert("", "end", iid=f"more-{key}", tags=("more",),
+                             values=("Afficher plus", "▼") + ("",) * 3 + (f"{total - len(rows)} autres",) + ("",) * 6)
+
+    def _show_more(self):
+        self.limit += PAGE
+        self.refresh()
+
+    def _on_click(self, event):
+        row = self.tree.identify_row(event.y)
+        if row.startswith("more-"):
+            self.after_idle(self._show_more)
+
+    def _reset_limit(self):
+        self.limit = PAGE
+        self.refresh()
 
     def _insert_row(self, r, t, label, tags):
         price = ("≈ " if t["price_is_average"] else "") + uc.euros(t["effective_nightly_price"])
@@ -242,6 +311,7 @@ class ShortStaysFrame(ttk.Frame):
             return
         message = f"Rétablir la réservation de {row['client']} ({uc.iso_to_display(row['arrival'])}) ?"
         conflicts = db.overlapping_short_stays(row["room_no"], row["arrival"], row["departure"], exclude_id=id_)
+        conflicts += db.overlapping_long_stays(row["room_no"], row["arrival"], row["departure"])
         if conflicts:
             message += (f"\n\nAttention, le logement {row['room_no']} a été réservé entre-temps :\n"
                         + overlap_text(conflicts))
@@ -671,7 +741,14 @@ class ShortStayDialog(tk.Toplevel):
         self.bdate_field.pack(side="left")
         bdate_row.pack(fill="x", pady=3)
 
-        text_row(left, "Logement", lambda p: ttk.Combobox(p, values=rooms, textvariable=self.v_room, width=21))
+        def room_field(p):
+            fr = ttk.Frame(p)
+            uc.accent_button(fr, "Choisir...", self._pick_room).pack(side="right", padx=(6, 0))
+            ttk.Combobox(fr, values=rooms, textvariable=self.v_room, width=8).pack(side="left", fill="x", expand=True)
+            return fr
+        text_row(left, "Logement", room_field)
+        self.room_info = ttk.Label(left, font=uc.FONT_SMALL)
+        self.room_info.pack(anchor="e")
         text_row(left, "Client", lambda p: ttk.Entry(p, textvariable=self.v_client, width=24))
         text_row(left, "Téléphone", lambda p: ttk.Entry(p, textvariable=self.v_phone, width=24))
         text_row(left, "Email (pour la facture)", lambda p: ttk.Entry(p, textvariable=self.v_email, width=24))
@@ -786,6 +863,11 @@ class ShortStayDialog(tk.Toplevel):
         self.v_channel.trace_add("write", _toggle_price_field)
         _toggle_price_field()
 
+        self._room_job = None
+        for var in (self.v_room, self.arr_field.var, self.dep_field.var):
+            var.trace_add("write", lambda *a: self._room_info_later())
+        self._show_room_info()
+
         self._suggested_price = None
         if self.is_new:
             self.v_room.trace_add("write", lambda *a: self._suggest_seasonal_rate())
@@ -796,6 +878,33 @@ class ShortStayDialog(tk.Toplevel):
         self._recalc()
         self._check_repeat_guest()
         uc.center_window(self, parent.winfo_toplevel())
+
+    def _pick_room(self):
+        def picked(room_no, arrival, departure):
+            self.arr_field.set_iso(arrival)
+            self.dep_field.set_iso(departure)
+            self.v_room.set(room_no)
+            self.grab_set()
+        picker = RoomPicker(
+            self, self.arr_field.get_iso(), self.dep_field.get_iso(), current=self.v_room.get().strip(),
+            on_pick=picked, exclude_short=None if self.is_new else self.row["id"],
+        )
+        self.wait_window(picker)
+        if self.winfo_exists():
+            self.grab_set()
+
+    def _room_info_later(self):
+        if self._room_job:
+            self.after_cancel(self._room_job)
+        self._room_job = self.after(250, self._show_room_info)
+
+    def _show_room_info(self):
+        self._room_job = None
+        a, d = self.arr_field.get_iso(), self.dep_field.get_iso()
+        availability = calc.rooms_availability(a, d, exclude_short=None if self.is_new else self.row["id"]) \
+            if a and d and a < d and self.v_room.get().strip() else None
+        text, color = room_summary(self.v_room.get().strip(), availability)
+        self.room_info.configure(text=text or "Bouton « Choisir... » : plan des étages", foreground=color)
 
     def _mark_paid(self):
         """Recopie les montants dus dans les montants reçus."""
@@ -952,7 +1061,7 @@ class ShortStayDialog(tk.Toplevel):
             exclude_id = None if self.is_new else self.row["id"]
             conflicts = db.overlapping_short_stays(
                 room_no, self.arr_field.get_iso(), self.dep_field.get_iso(), exclude_id=exclude_id
-            )
+            ) + db.overlapping_long_stays(room_no, self.arr_field.get_iso(), self.dep_field.get_iso())
             if conflicts:
                 if not uc.confirm(
                     "Chevauchement de réservation",

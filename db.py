@@ -16,7 +16,7 @@ DB_FILENAME = "arcantis.db"
 # Version de la structure de la base (PRAGMA user_version). À augmenter à
 # chaque ajout de colonne ou de table : une copie de sécurité est alors faite
 # automatiquement avant de mettre à jour une base déjà en service.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 # Chambre où dort le personnel du matin (voir init_db).
 STAFF_ROOM_NO = "322"
@@ -29,6 +29,7 @@ CHANNEL_FIXED = "Direction (montant fixe)"
 # Réglages lus pour chaque réservation affichée, gardés en mémoire pour ne pas
 # rouvrir la base plusieurs fois par ligne. Vidé à chaque modification.
 _cache = {}
+_lock_file = None
 
 
 def app_dir():
@@ -181,6 +182,17 @@ CREATE TABLE IF NOT EXISTS seasonal_rates (
 );
 """
 
+# Pour que les écrans restent rapides après plusieurs années de réservations.
+INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_short_arrival ON short_stays(cancelled, arrival);
+CREATE INDEX IF NOT EXISTS idx_short_departure ON short_stays(cancelled, departure);
+CREATE INDEX IF NOT EXISTS idx_short_room ON short_stays(room_no, departure);
+CREATE INDEX IF NOT EXISTS idx_short_phone ON short_stays(phone);
+CREATE INDEX IF NOT EXISTS idx_short_email ON short_stays(client_email);
+CREATE INDEX IF NOT EXISTS idx_long_room ON long_stays(room_no);
+CREATE INDEX IF NOT EXISTS idx_payments_stay ON long_stay_payments(long_stay_id);
+"""
+
 DEFAULT_SETTINGS = {
     "hotel_name": "Résidence Arcantis - Épinay-sur-Seine",
     "tourist_tax_rate": "2.93",
@@ -201,6 +213,8 @@ DEFAULT_SETTINGS = {
     # ---- sauvegarde automatique ---------------------------------------
     "backup_folder": "",  # vide = sous-dossier "Sauvegardes" à côté de la base
     "last_auto_backup": "",
+    "external_backup_folder": "",  # deuxième copie, sur une clé USB ou un autre disque
+    "last_external_backup": "",
 }
 
 DEFAULT_ROOM_TYPES = [("ST", "Studio"), ("2P", "2 pièces")]
@@ -314,8 +328,13 @@ def init_db():
             # ---- version 3 : canaux de la direction, notes modifiables
             ("channels", "is_fixed_total", "INTEGER NOT NULL DEFAULT 0"),
             ("handover_notes", "edited_at", "TEXT"),
+            # ---- version 4 : départ réel d'un long séjour
+            ("long_stays", "departure", "TEXT"),
+            # ---- version 5 : étages, chambres accessibles
+            ("rooms", "pmr", "INTEGER NOT NULL DEFAULT 0"),
         ):
             _add_column(conn, table, column, definition)
+        conn.executescript(INDEXES)  # après l'ajout des colonnes
         if version < 2:
             # Une seule fois : si la réception la supprime ensuite, elle ne
             # revient pas. Une chambre 322 déjà créée à la main garde son état,
@@ -383,10 +402,11 @@ def init_db():
 
 # ---------------------------------------------------------------- settings
 def get_setting(key, default=None):
-    conn = connect()
-    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-    conn.close()
-    return row["value"] if row else default
+    if "settings" not in _cache:
+        conn = connect()
+        _cache["settings"] = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM settings")}
+        conn.close()
+    return _cache["settings"].get(key, default)
 
 
 def set_setting(key, value):
@@ -549,6 +569,28 @@ def is_staff_room(room_no):
     return bool(room and room["is_staff"])
 
 
+def open_rooms(rooms, status):
+    """Met en vente des chambres : [(n°, type, pmr)]. Une chambre qui existe
+    déjà n'est pas touchée. Retourne le nombre de chambres ajoutées."""
+    conn = connect()
+    with conn:
+        before = conn.total_changes
+        conn.executemany(
+            "INSERT OR IGNORE INTO rooms(room_no, type, pmr, status, status_updated) VALUES (?, ?, ?, ?, ?)",
+            [(no, type_, 1 if pmr else 0, status, now_iso()) for no, type_, pmr in rooms],
+        )
+        added = conn.total_changes - before
+    conn.close()
+    return added
+
+
+def set_room_pmr(room_no, pmr):
+    conn = connect()
+    with conn:
+        conn.execute("UPDATE rooms SET pmr=? WHERE room_no=?", (1 if pmr else 0, room_no))
+    conn.close()
+
+
 def set_room_staff(room_no, is_staff):
     conn = connect()
     with conn:
@@ -610,28 +652,104 @@ def delete_room(room_no):
 
 
 # -------------------------------------------------------------- short stays
-def list_short_stays(search=None, date_from=None, date_to=None, include_cancelled=False):
+_SEARCH = " AND (client LIKE ? OR room_no LIKE ? OR reservation_no LIKE ? OR phone LIKE ?)"
+
+
+def list_short_stays(search=None, date_from=None, date_to=None, include_cancelled=False, room_no=None):
     """Les réservations annulées sont exclues par défaut, pour ne jamais
-    compter dans l'occupation, la taxe ou le registre par oubli."""
+    compter dans l'occupation, la taxe ou le registre par oubli.
+    date_from / date_to : séjours qui recoupent cette période. À préciser dès
+    que possible : la base peut contenir plus de 100 000 réservations."""
     conn = connect()
     q = "SELECT * FROM short_stays WHERE 1=1"
     if not include_cancelled:
         q += " AND cancelled=0"
     params = []
     if search:
-        q += " AND (client LIKE ? OR room_no LIKE ? OR reservation_no LIKE ? OR phone LIKE ?)"
+        q += _SEARCH
         like = f"%{search}%"
         params += [like, like, like, like]
     if date_from:
         q += " AND departure >= ?"
         params.append(date_from)
     if date_to:
-        q += " AND arrival <= ?"
+        # "+" : chercher par date de départ, bien plus sélectif pour le présent.
+        q += " AND +arrival <= ?" if date_from else " AND arrival <= ?"
         params.append(date_to)
+    if room_no:
+        q += " AND room_no = ?"
+        params.append(room_no)
     q += " ORDER BY arrival DESC, id DESC"
     rows = conn.execute(q, params).fetchall()
     conn.close()
     return rows
+
+
+_STAY_VIEWS = {
+    "day": ("cancelled=0 AND +arrival<=:day AND departure>=:day", "arrival, id"),
+    "upcoming": ("cancelled=0 AND arrival>:day", "arrival, length(room_no), room_no"),
+    "past": ("cancelled=0 AND departure<:day", "departure DESC, id DESC"),
+    "cancelled": ("cancelled=1", "arrival DESC, id DESC"),
+}
+
+
+def short_stays_view(view, day, search=None, limit=None):
+    """Une partie de la liste des courts séjours autour d'un jour (ISO) :
+    (réservations, nombre total). limit évite de charger des années de
+    réservations pour n'en afficher que quelques-unes."""
+    where, order = _STAY_VIEWS[view]
+    params = {"day": day}
+    if search:
+        where += (" AND (client LIKE :like OR room_no LIKE :like OR reservation_no LIKE :like OR phone LIKE :like)")
+        params["like"] = f"%{search}%"
+    conn = connect()
+    total = conn.execute(f"SELECT COUNT(*) FROM short_stays WHERE {where}", params).fetchone()[0]
+    q = f"SELECT * FROM short_stays WHERE {where} ORDER BY {order}"
+    if limit is not None and total > limit:
+        q += f" LIMIT {int(limit)}"
+    rows = conn.execute(q, params).fetchall() if total else []
+    conn.close()
+    return rows, total
+
+
+def list_unpaid_candidates(day, search=None):
+    """Séjours commencés dont le montant reçu semble inférieur au montant dû.
+    Premier tri rapide : le calcul exact reste calculations.short_stay_totals."""
+    q = (
+        "SELECT * FROM short_stays WHERE cancelled=0 AND arrival<=? "
+        "AND COALESCE(channel, '') NOT IN (SELECT name FROM channels WHERE is_owner_free=1) "
+        "AND COALESCE(accom_collected, 0) + COALESCE(tax_collected, 0) + 0.005 < "
+        "COALESCE(accommodation_amount_override, nightly_price * (julianday(departure) - julianday(arrival))) "
+        "+ MAX(guests - guests_exempt, 0) * (julianday(departure) - julianday(arrival)) * ?"
+    )
+    params = [day, tourist_tax_rate()]
+    if search:
+        q += _SEARCH
+        params += [f"%{search}%"] * 4
+    conn = connect()
+    rows = conn.execute(q + " ORDER BY arrival DESC, id DESC", params).fetchall()
+    conn.close()
+    return rows
+
+
+def list_stays_by_arrival(first, last):
+    """Réservations (annulées comprises) dont l'arrivée est entre ces dates."""
+    conn = connect()
+    rows = conn.execute(
+        "SELECT * FROM short_stays WHERE cancelled IN (0, 1) AND arrival BETWEEN ? AND ?", (first, last),
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def count_short_stays(date_from=None, date_to=None):
+    conn = connect()
+    n = conn.execute(
+        "SELECT COUNT(*) FROM short_stays WHERE cancelled=0 AND departure>=? AND arrival<=?",
+        (date_from or "", date_to or "9999-12-31"),
+    ).fetchone()[0]
+    conn.close()
+    return n
 
 
 def get_short_stay(id_):
@@ -766,7 +884,7 @@ def get_long_stay(id_):
 def save_long_stay(data, id_=None):
     fields = [
         "convention_no", "room_no", "occupant", "channel", "arrival",
-        "duration_months", "end_date", "monthly_rent", "monthly_charges",
+        "duration_months", "end_date", "departure", "monthly_rent", "monthly_charges",
         "payment_mode", "active", "notes",
     ]
     values = [data.get(f) for f in fields]
@@ -789,6 +907,29 @@ def save_long_stay(data, id_=None):
             new_id = id_
     conn.close()
     return new_id
+
+
+def close_departed_long_stays(today):
+    """Une convention dont la date de départ est atteinte est terminée."""
+    conn = connect()
+    with conn:
+        conn.execute("UPDATE long_stays SET active=0 WHERE active=1 AND departure<=?", (today,))
+    conn.close()
+
+
+def overlapping_long_stays(room_no, arrival, departure, exclude_id=None):
+    """Conventions actives qui occupent le logement sur [arrival, departure).
+    Sans date de départ, une convention court toujours."""
+    if not room_no:
+        return []
+    conn = connect()
+    rows = conn.execute(
+        "SELECT * FROM long_stays WHERE active=1 AND room_no=? AND COALESCE(arrival, '') < ? "
+        "AND (departure IS NULL OR departure > ?) AND id != ?",
+        (room_no, departure, arrival, exclude_id or 0),
+    ).fetchall()
+    conn.close()
+    return rows
 
 
 def find_long_stay(convention_no, room_no, occupant, arrival):
@@ -1115,6 +1256,77 @@ def maybe_auto_backup(keep=30):
         return dest
     except (OSError, sqlite3.Error):
         return None
+
+
+def external_backup(keep=30):
+    """Copie la base hors du PC (clé USB, autre disque), une par jour, mise à
+    jour à chaque appel. Retourne True si la copie est faite. Le dossier n'est
+    jamais créé : s'il manque, c'est que la clé n'est pas branchée."""
+    folder = get_setting("external_backup_folder")
+    if not folder or not os.path.isdir(folder):
+        return False
+    dest = os.path.join(folder, f"arcantis_{datetime.now().strftime('%Y%m%d')}.db")
+    if os.path.abspath(dest) == os.path.abspath(db_path()):
+        return False
+    try:
+        # Écrite à côté puis renommée : une clé retirée en pleine copie
+        # n'abîme pas la copie précédente.
+        if os.path.exists(dest + ".tmp"):
+            os.remove(dest + ".tmp")  # reste d'une copie interrompue
+        _copy_database(dest + ".tmp")
+        os.replace(dest + ".tmp", dest)
+        set_setting("last_external_backup", now_iso())
+        for old in sorted(f for f in os.listdir(folder) if re.match(r"arcantis_\d{8}\.db$", f))[:-keep]:
+            os.remove(os.path.join(folder, old))
+        return True
+    except (OSError, sqlite3.Error):
+        return get_setting("last_external_backup", "")[:10] == datetime.now().strftime("%Y-%m-%d")
+
+
+def same_disk(folder):
+    """Ce dossier est-il sur le même disque que la base ?"""
+    try:
+        return os.stat(folder).st_dev == os.stat(app_dir()).st_dev
+    except OSError:
+        return False
+
+
+def backup_status():
+    """(message, est-ce un problème ?) pour le bandeau du bas."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    if get_setting("last_auto_backup") != today:
+        return "Sauvegarde du jour impossible : vérifiez le dossier dans Paramètres > Sauvegarde", True
+    folder = get_setting("external_backup_folder")
+    if not folder:
+        return "Sauvegarde hors du PC : non réglée (Paramètres > Sauvegarde)", True
+    last = get_setting("last_external_backup") or ""
+    if last[:10] == today:
+        return f"Sauvegarde hors du PC : aujourd'hui à {last[11:16]}", False
+    when = datetime.strptime(last[:10], "%Y-%m-%d").strftime("%d/%m/%Y") if last else "aucune"
+    return f"Sauvegarde hors du PC : branchez la clé ou le disque (dernière copie : {when})", True
+
+
+def lock_single_instance():
+    """Réserve la base à ce programme. Retourne False s'il est déjà ouvert.
+    Le système libère le verrou tout seul, même après un plantage."""
+    global _lock_file
+    try:
+        handle = open(os.path.join(app_dir(), "arcantis.lock"), "a+")
+    except OSError:
+        return True  # dossier non accessible : init_db l'expliquera
+    try:
+        handle.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return False
+    _lock_file = handle  # gardé ouvert tant que le programme tourne
+    return True
 
 
 def manual_backup(dest):

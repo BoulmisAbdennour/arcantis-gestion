@@ -23,6 +23,7 @@ class SettingsFrame(ttk.Frame):
         nb.add(StaffFrame(nb), text="Utilisateurs")
         nb.add(ActivityLogFrame(nb), text="Journal d'activité")
         nb.add(ImportExportFrame(nb, self.on_data_changed), text="Import / Export")
+        nb.add(BackupFrame(nb, self.on_data_changed), text="Sauvegarde")
 
 
 class GeneralFrame(ttk.Frame):
@@ -35,7 +36,8 @@ class GeneralFrame(ttk.Frame):
         self.v_name = tk.StringVar(value=db.get_setting("hotel_name", ""))
         self.v_tax = tk.StringVar(value=db.get_setting("tourist_tax_rate", "2.93"))
         self.v_year = tk.StringVar(value=db.get_setting("year", "2026"))
-        self.v_units = tk.StringVar(value=db.get_setting("total_units", "42"))
+        self.v_units = tk.StringVar()
+        self.bind("<Map>", lambda e: self.v_units.set(str(len(db.list_rooms()))))
 
         def row(label, var, width=30, readonly=False, note=None):
             fr = ttk.Frame(form)
@@ -52,7 +54,7 @@ class GeneralFrame(ttk.Frame):
             note="verrouillé — tarif fixé par la commune",
         )
         row("Année de suivi", self.v_year)
-        row("Nombre total de logements (info)", self.v_units)
+        row("Logements en vente", self.v_units, readonly=True, note="pour ouvrir un étage : Chambres > Étages en travaux")
 
         uc.accent_button(form, "Enregistrer", self._save).pack(anchor="w", pady=(12, 0))
 
@@ -61,7 +63,6 @@ class GeneralFrame(ttk.Frame):
         # désactivé et sa valeur n'est jamais réécrite ici, quoi qu'il arrive à l'interface.
         db.set_setting("hotel_name", self.v_name.get().strip())
         db.set_setting("year", self.v_year.get().strip() or "2026")
-        db.set_setting("total_units", self.v_units.get().strip() or "0")
         self.on_data_changed()
         uc.info("Paramètres", "Enregistré.")
 
@@ -516,7 +517,29 @@ class ImportExportFrame(ttk.Frame):
         ).pack(anchor="w", pady=(2, 8))
         uc.accent_button(inner, "Exporter un rapport...", self._export_dialog).pack(anchor="w")
 
-        ttk.Separator(inner).pack(fill="x", pady=16)
+    def _import(self):
+        path = filedialog.askopenfilename(title="Choisir un classeur Excel", filetypes=[("Classeur Excel", "*.xlsx")])
+        if not path:
+            return
+        try:
+            summary = importer.import_workbook(path)
+        except Exception as exc:  # noqa: BLE001 - on veut afficher l'erreur à l'utilisateur
+            uc.error("Import", f"Échec de l'import :\n{exc}")
+            return
+        self.on_data_changed()
+        uc.info("Import terminé", "\n".join(summary) if summary else "Rien n'a été importé.")
+
+    def _export_dialog(self):
+        import ui_export
+        ui_export.ExportOptionsDialog(self)
+
+
+class BackupFrame(ttk.Frame):
+    def __init__(self, parent, on_data_changed):
+        super().__init__(parent)
+        self.on_data_changed = on_data_changed
+        inner = ttk.Frame(self, padding=20)
+        inner.pack(anchor="nw", fill="x")
 
         uc.section_title(inner, "Sauvegarde de la base de données").pack(anchor="w")
         ttk.Label(
@@ -540,7 +563,20 @@ class ImportExportFrame(ttk.Frame):
         folder_row.pack(fill="x")
         ttk.Entry(folder_row, textvariable=self.v_backup_folder, width=55).pack(side="left")
         ttk.Button(folder_row, text="Parcourir...", command=self._choose_backup_folder).pack(side="left", padx=(8, 0))
-        ttk.Button(inner, text="Enregistrer ce dossier", command=self._save_backup_folder).pack(anchor="w", pady=(8, 0))
+        ttk.Button(folder_row, text="Enregistrer ce dossier", command=self._save_backup_folder).pack(side="left", padx=(8, 0))
+
+        ttk.Label(
+            inner,
+            text="Deuxième copie hors du PC (clé USB, autre disque), faite à l'ouverture et à la fermeture du "
+                 "programme. C'est elle qui protège vos données si le PC tombe en panne ou est volé :",
+            foreground=uc.COLOR_TEXT_MUTED, justify="left", wraplength=640,
+        ).pack(anchor="w", pady=(12, 8))
+        self.v_external = tk.StringVar(value=db.get_setting("external_backup_folder", ""))
+        ext_row = ttk.Frame(inner)
+        ext_row.pack(fill="x")
+        ttk.Entry(ext_row, textvariable=self.v_external, width=55, state="readonly").pack(side="left")
+        ttk.Button(ext_row, text="Choisir...", command=self._choose_external).pack(side="left", padx=(8, 0))
+        ttk.Button(ext_row, text="Désactiver", command=lambda: self._set_external("")).pack(side="left", padx=(8, 0))
 
     def _choose_backup_folder(self):
         path = filedialog.askdirectory(title="Dossier de sauvegarde automatique")
@@ -551,21 +587,30 @@ class ImportExportFrame(ttk.Frame):
         db.set_setting("backup_folder", self.v_backup_folder.get().strip())
         uc.info("Sauvegarde automatique", "Dossier enregistré.")
 
-    def _import(self):
-        path = filedialog.askopenfilename(title="Choisir un classeur Excel", filetypes=[("Classeur Excel", "*.xlsx")])
+    def _choose_external(self):
+        path = filedialog.askdirectory(title="Clé USB ou autre disque")
         if not path:
             return
-        try:
-            summary = importer.import_workbook(path)
-        except Exception as exc:  # noqa: BLE001 - on veut afficher l'erreur à l'utilisateur
-            uc.error("Import", f"Échec de l'import :\n{exc}")
+        if db.same_disk(path) and not uc.confirm(
+            "Même disque",
+            "Ce dossier est sur le même disque que le programme : en cas de panne du PC, cette copie serait "
+            "perdue aussi.\n\nL'utiliser quand même ?",
+        ):
             return
-        self.on_data_changed()
-        uc.info("Import terminé", "\n".join(summary) if summary else "Rien n'a été importé.")
+        self._set_external(path)
 
-    def _export_dialog(self):
-        import ui_export
-        ui_export.ExportOptionsDialog(self)
+    def _set_external(self, path):
+        previous = db.get_setting("external_backup_folder", ""), db.get_setting("last_external_backup", "")
+        db.set_setting("external_backup_folder", path)
+        db.set_setting("last_external_backup", "")
+        if path and not db.external_backup():
+            db.set_setting("external_backup_folder", previous[0])
+            db.set_setting("last_external_backup", previous[1])
+            uc.error("Sauvegarde hors du PC", f"Impossible d'écrire dans ce dossier :\n{path}")
+            return
+        self.v_external.set(path)
+        self.on_data_changed()
+        uc.info("Sauvegarde hors du PC", f"Première copie faite dans :\n{path}" if path else "Désactivée.")
 
     def _backup(self):
         path = filedialog.asksaveasfilename(

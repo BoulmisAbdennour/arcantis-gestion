@@ -1,11 +1,14 @@
 """Onglet 'Longs séjours' : conventions d'hébergement + encaissements mensuels."""
 import tkinter as tk
+from datetime import date
 from tkinter import filedialog, ttk
 
 import calculations as calc
 import db
 import session
 import ui_common as uc
+from ui_room_picker import RoomPicker
+from ui_short_stays import overlap_text
 
 MONTH_NAMES = ["Janv.", "Févr.", "Mars", "Avr.", "Mai", "Juin", "Juil.", "Août", "Sept.", "Oct.", "Nov.", "Déc."]
 
@@ -41,7 +44,7 @@ class LongStaysFrame(ttk.Frame):
         columns = ("room", "occupant", "arrival", "rent", "charges", "total", "status")
         headers = ["Logt", "Occupant", "Arrivée", "Loyer", "Charges", "Total mensuel", "Statut"]
         self.tree = ttk.Treeview(self, columns=columns, show="headings", selectmode="browse")
-        widths = [60, 220, 90, 90, 90, 110, 100]
+        widths = [60, 220, 90, 90, 90, 110, 190]
         for c, h, w in zip(columns, headers, widths):
             self.tree.heading(c, text=h)
             self.tree.column(c, width=w, anchor="center" if c not in ("occupant",) else "w")
@@ -65,10 +68,21 @@ class LongStaysFrame(ttk.Frame):
                 "", "end", iid=str(r["id"]),
                 values=(r["room_no"] or "", r["occupant"], uc.iso_to_display(r["arrival"]),
                         uc.euros(r["monthly_rent"]), uc.euros(r["monthly_charges"]), uc.euros(total),
-                        "En cours" if r["active"] else "Terminée"),
+                        self._status_text(r)),
                 tags=("odd",) if idx % 2 else (),
             )
         self.summary_var.set(f"{len(rows)} convention(s)  ·  Total loyers + charges / mois : {uc.euros(total_month)}")
+
+    @staticmethod
+    def _status_text(r):
+        if not r["active"]:
+            return f"Terminée le {uc.iso_to_display(r['departure'])}" if r["departure"] else "Terminée"
+        if r["departure"]:
+            return f"Départ le {uc.iso_to_display(r['departure'])}"
+        end = calc.long_stay_expected_end(r)
+        if end and end <= date.today():
+            return f"À vérifier (fin le {calc.fmt_date(end)})"
+        return "En cours"
 
     def _selected_id(self):
         sel = self.tree.selection()
@@ -222,7 +236,12 @@ class LongStayDialog(tk.Toplevel):
             fr.pack(fill="x", pady=3)
 
         text_row(left, "N° convention", lambda p: ttk.Entry(p, textvariable=self.v_conv, width=24))
-        text_row(left, "Logement", lambda p: ttk.Combobox(p, values=rooms, textvariable=self.v_room, width=21))
+        def room_field(p):
+            fr = ttk.Frame(p)
+            uc.accent_button(fr, "Choisir...", self._pick_room).pack(side="right", padx=(6, 0))
+            ttk.Combobox(fr, values=rooms, textvariable=self.v_room, width=8).pack(side="left", fill="x", expand=True)
+            return fr
+        text_row(left, "Logement", room_field)
         text_row(left, "Occupant", lambda p: ttk.Entry(p, textvariable=self.v_occupant, width=24))
         text_row(left, "Canal / origine", lambda p: ttk.Combobox(p, values=channels, textvariable=self.v_channel, width=21))
 
@@ -233,6 +252,11 @@ class LongStayDialog(tk.Toplevel):
         arr_row.pack(fill="x", pady=3)
 
         text_row(left, "Durée (mois)", lambda p: ttk.Entry(p, textvariable=self.v_duration, width=24))
+        dep_row = ttk.Frame(left)
+        ttk.Label(dep_row, text="Départ (si connu)", width=20, anchor="w").pack(side="left")
+        self.dep_field = uc.DateField(dep_row, initial=uc.iso_to_display(g["departure"]) if g.get("departure") else "")
+        self.dep_field.pack(side="left")
+        dep_row.pack(fill="x", pady=3)
         text_row(left, "Loyer mensuel (€)", lambda p: ttk.Entry(p, textvariable=self.v_rent, width=24))
         text_row(left, "Charges mensuelles (€)", lambda p: ttk.Entry(p, textvariable=self.v_charges, width=24))
         text_row(left, "Mode de paiement", lambda p: ttk.Combobox(p, values=pay_modes, textvariable=self.v_pay, width=21))
@@ -280,6 +304,19 @@ class LongStayDialog(tk.Toplevel):
 
         uc.center_window(self, parent.winfo_toplevel())
 
+    def _pick_room(self):
+        def picked(room_no, arrival, departure):
+            self.v_room.set(room_no)
+            self.arr_field.set_iso(arrival)
+            self.dep_field.set_iso(departure)
+        picker = RoomPicker(
+            self, self.arr_field.get_iso(), self.dep_field.get_iso(), current=self.v_room.get().strip(),
+            on_pick=picked, exclude_long=None if self.is_new else self.row["id"], open_ended=True,
+        )
+        self.wait_window(picker)
+        if self.winfo_exists():
+            self.grab_set()
+
     def _show_year(self):
         for m, entry in enumerate(self.month_entries, start=1):
             entry.configure(textvariable=self.month_vars[f"{self.v_year.get()}-{m:02d}"])
@@ -308,6 +345,21 @@ class LongStayDialog(tk.Toplevel):
                 uc.warn("Convention", f"Valeur numérique invalide pour « {label} ».")
                 return
 
+        if not self.arr_field.is_valid(required=False) or not self.dep_field.is_valid(required=False):
+            uc.warn("Convention", "Dates d'arrivée / départ invalides (format JJ/MM/AAAA).")
+            return
+        arrival, departure = self.arr_field.get_iso() or None, self.dep_field.get_iso() or None
+        if arrival and departure and departure <= arrival:
+            uc.warn("Convention", "La date de départ doit être après la date d'arrivée.")
+            return
+        today = date.today().isoformat()
+        active = self.v_active.get()
+        if active and departure and departure <= today:
+            if self.row and not self.row["active"]:
+                uc.warn("Convention", "Pour réactiver cette convention, effacez d'abord la date de départ.")
+                return
+            active = False
+
         room_no = self.v_room.get().strip() or None
         if room_no and db.is_staff_room(room_no):
             uc.warn("Convention", f"Le logement {room_no} est réservé au personnel : il ne peut pas être loué.")
@@ -320,18 +372,34 @@ class LongStayDialog(tk.Toplevel):
             ):
                 return
 
+        changed = self.is_new or (room_no, arrival, departure, active) != (
+            self.row["room_no"] or None, self.row["arrival"] or None, self.row["departure"] or None,
+            bool(self.row["active"]),
+        )
+        if room_no and active and changed:
+            start, end = max(arrival or today, today), departure or "9999-12-31"
+            conflicts = db.overlapping_short_stays(room_no, start, end) + db.overlapping_long_stays(
+                room_no, start, end, exclude_id=None if self.is_new else self.row["id"])
+            if conflicts and not uc.confirm(
+                "Logement déjà pris",
+                f"Le logement {room_no} est déjà réservé sur cette période :\n\n"
+                f"{overlap_text(conflicts)}\n\nEnregistrer quand même ?",
+            ):
+                return
+
         data = {
             "convention_no": self.v_conv.get().strip(),
             "room_no": room_no,
             "occupant": self.v_occupant.get().strip(),
             "channel": self.v_channel.get().strip(),
-            "arrival": self.arr_field.get_iso(),
+            "arrival": arrival,
             "duration_months": int(f(self.v_duration.get(), 0)) or None,
-            "end_date": None,
+            "end_date": None if self.is_new else self.row["end_date"],
+            "departure": departure,
             "monthly_rent": f(self.v_rent.get()),
             "monthly_charges": f(self.v_charges.get()),
             "payment_mode": self.v_pay.get().strip(),
-            "active": 1 if self.v_active.get() else 0,
+            "active": 1 if active else 0,
             "notes": self.v_notes.get().strip(),
         }
         old_room_no = None if self.is_new else (self.row["room_no"] or None)

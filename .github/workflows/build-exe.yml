@@ -29,6 +29,18 @@ jobs:
           --icon "assets\icon.ico" --add-data "assets;assets"
           --collect-data sv_ttk --collect-data reportlab app.py
 
+      - name: Essai de demarrage de l'executable
+        shell: pwsh
+        run: |
+          mkdir essai | Out-Null
+          Copy-Item dist/GestionArcantis.exe essai/
+          Start-Process essai/GestionArcantis.exe
+          Start-Sleep -Seconds 25
+          if (Test-Path essai/erreur.log) { Get-Content essai/erreur.log; exit 1 }
+          if (-not (Test-Path essai/arcantis.db)) { Write-Error "Base non creee"; exit 1 }
+          if (-not (Get-Process GestionArcantis -ErrorAction SilentlyContinue)) { Write-Error "Le programme s'est ferme"; exit 1 }
+          Stop-Process -Name GestionArcantis -Force
+
       - uses: actions/upload-artifact@v4
         with:
           name: GestionArcantis-exe

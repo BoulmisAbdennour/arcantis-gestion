@@ -38,7 +38,7 @@ class DailyRecapFrame(ttk.Frame):
         self.grid_frame.pack(fill="x", padx=16, pady=8)
         for col in range(4):
             self.grid_frame.grid_columnconfigure(col, weight=1, uniform="recap")
-        self.refresh()
+        # Rempli à l'ouverture de l'onglet (voir App.refresh_current_tab).
 
     def refresh(self):
         for w in self.grid_frame.winfo_children():
@@ -86,8 +86,7 @@ class MonthlyRecapFrame(ttk.Frame):
         uc.section_title(self, "CA hébergement par mois").pack(anchor="w", padx=16, pady=(8, 0))
         self.chart = uc.BarChart(self, height=140)
         self.chart.pack(fill="x", padx=16, pady=(4, 16))
-
-        self.refresh()
+        # Rempli à l'ouverture de l'onglet (voir App.refresh_current_tab).
 
     def refresh(self):
         for row in self.tree.get_children():
@@ -96,12 +95,10 @@ class MonthlyRecapFrame(ttk.Frame):
             year = int(self.year_var.get())
         except ValueError:
             return
-        short_stays = db.list_short_stays(include_cancelled=True)
         totals = {"reservations": 0, "nights": 0, "revenue": 0.0, "tax_due": 0.0, "tax_collected": 0.0, "accom_collected": 0.0,
                   "cancellations": 0, "cancel_kept": 0.0}
         revenue_by_month = []
-        for m in range(1, 13):
-            r = calc.monthly_recap(year, m, short_stays)
+        for m, r in enumerate(calc.yearly_recap(year), start=1):
             for k in totals:
                 totals[k] += r[k]
             revenue_by_month.append(r["revenue"])

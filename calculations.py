@@ -3,7 +3,9 @@
 Toute la logique métier (ce qui dans le classeur Excel était des formules)
 est regroupée ici, pour qu'elle soit la même partout dans le programme.
 """
+import calendar
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 
 import db
 
@@ -13,6 +15,11 @@ def parse_date(s):
         return None
     if isinstance(s, date):
         return s
+    return _parse_text(s)
+
+
+@lru_cache(maxsize=10000)  # les mêmes dates reviennent pour chaque réservation
+def _parse_text(s):
     for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
         try:
             return datetime.strptime(s, fmt).date()
@@ -193,7 +200,7 @@ def daily_recap(ref_date, short_stays=None, long_stays=None):
     ref = parse_date(ref_date) if isinstance(ref_date, str) else ref_date
     if short_stays is None:
         import db as _db
-        short_stays = _db.list_short_stays()
+        short_stays = _db.list_short_stays(date_from=to_iso(ref), date_to=to_iso(ref))
 
     arrivals = 0
     departures = 0
@@ -236,7 +243,7 @@ def monthly_recap(year, month, short_stays=None):
     """Une ligne 'par mois d'arrivée', comme l'onglet Synthèse."""
     if short_stays is None:
         import db as _db
-        short_stays = _db.list_short_stays(include_cancelled=True)
+        short_stays = _db.list_stays_by_arrival(f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-31")
     key = f"{year:04d}-{month:02d}"
     reservations = 0
     nights = 0
@@ -279,22 +286,59 @@ def monthly_recap(year, month, short_stays=None):
     }
 
 
-def _current_room_occupant(room_no, today, short_stays, long_stays):
-    """(occupant, date d'arrivée) si une réservation (courte ou longue)
-    couvre aujourd'hui pour ce logement, sinon None."""
+def yearly_recap(year):
+    """Les douze monthly_recap d'une année, en ne lisant la base qu'une fois."""
+    import db as _db
+    months = {m: [] for m in range(1, 13)}
+    for r in _db.list_stays_by_arrival(f"{year:04d}-01-01", f"{year:04d}-12-31"):
+        a = parse_date(r["arrival"])
+        if a:
+            months[a.month].append(r)
+    return [monthly_recap(year, m, rows) for m, rows in months.items()]
+
+
+def _last_sync(today):
+    """Jour de la dernière actualisation des états (aujourd'hui au plus)."""
+    import db as _db
+    return min(parse_date(_db.get_setting("rooms_synced_on")) or today, today)
+
+
+def _current_room_occupants(room_no, today, short_stays, long_stays):
+    """[(occupant, date d'arrivée)] des réservations (courtes ou longues) qui
+    couvrent aujourd'hui pour ce logement. Une convention sans date d'arrivée
+    est considérée déjà en place, comme sur l'écran Accueil."""
+    found = []
     for r in short_stays:
         if r["room_no"] != room_no or is_cancelled(r):
             continue
         a, dep = parse_date(r["arrival"]), parse_date(r["departure"])
         if a and dep and a <= today < dep:
-            return r["client"], a
+            found.append((r["client"], a))
     for r in long_stays:
         if r["room_no"] != room_no or not r["active"]:
             continue
-        a = parse_date(r["arrival"])
-        if a and a <= today:
-            return r["occupant"], a
-    return None
+        a, dep = parse_date(r["arrival"]) or date.min, parse_date(r["departure"])
+        if a <= today and (dep is None or today < dep):
+            found.append((r["occupant"], a))
+    return found
+
+
+def _uncleaned_departure(room, today, short_stays, long_stays, staying=None):
+    """Un client est-il parti sans que l'état du logement en tienne compte ?
+    Vrai pour un départ d'aujourd'hui, ou survenu depuis la dernière
+    actualisation (programme resté fermé), si rien n'a été noté sur le
+    logement depuis. Les départs plus anciens ont déjà été traités.
+    staying : client présent aujourd'hui, qui ne fait que prolonger."""
+    last_sync = _last_sync(today)
+    noted = max(parse_date((room[c] or "")[:10]) or date.min for c in ("status_updated", "cleaned_at"))
+    departures = [
+        (parse_date(r["departure"]), r["client"]) for r in short_stays
+        if r["room_no"] == room["room_no"] and not is_cancelled(r)
+    ] + [(parse_date(r["departure"]), r["occupant"]) for r in long_stays if r["room_no"] == room["room_no"]]
+    return any(
+        d and who != staying and noted < d <= today and (d == today or d > last_sync)
+        for d, who in departures
+    )
 
 
 def _next_room_reservation(room_no, today, short_stays, long_stays):
@@ -319,79 +363,94 @@ def _next_room_reservation(room_no, today, short_stays, long_stays):
     return candidates[0][1]
 
 
-def sync_room_occupancy(room_no, short_stays=None, long_stays=None):
+def sync_room_occupancy(room_no, short_stays=None, long_stays=None, room=None):
     """Aligne automatiquement l'état d'un logement sur ses réservations,
     pour qu'il n'y ait jamais besoin de modifier à la fois une réservation
     et l'état du logement séparément (source unique de vérité) :
 
+      - hors service : jamais modifié, c'est la réception qui décide
       - une réservation en cours aujourd'hui   -> "Occupée"
       - une arrivée aujourd'hui dans un logement pas encore nettoyé
-        (sale, ou quitté ce matin par le client précédent) -> "Libre et
-        sale" tant que le ménage n'est pas fait, puis "Occupée" : sinon
-        le logement le plus urgent manquerait sur la liste de ménage
-      - un départ qui vient d'avoir lieu (plus aucune réservation en
-        cours alors que l'état était "Occupée") -> "Libre et sale"
-        (le ménage reste une action manuelle ensuite, pour repasser à
-        "Libre et propre")
-      - une réservation à venir sur un logement libre -> "Réservée"
+        (sale, ou quitté par l'occupant précédent) -> "Libre et sale"
+        tant que le ménage n'est pas fait, puis "Occupée" : sinon le
+        logement le plus urgent manquerait sur la liste de ménage
+      - un départ (fin du séjour, départ anticipé, changement de
+        logement, annulation en cours de séjour), même survenu pendant
+        que le programme était fermé -> "Libre et sale" ; le ménage
+        reste une action manuelle, pour repasser à "Libre et propre"
+      - une réservation à venir sur un logement propre -> "Réservée"
       - une réservation à venir annulée/déplacée -> redevient "Libre
         et propre"
-      - sinon (HS, ménage en cours...) : l'état n'est jamais modifié,
-        ce sont des actions manuelles de la réception.
 
-    Un état "Occupée" ou "Réservée" posé à la main (sans réservation
-    associée, ex. via "Changer l'état...") n'est jamais repris ni
-    effacé automatiquement : seul un état que cette fonction a
-    elle-même posé peut ensuite être repris par elle (voir le marqueur
-    auto_synced dans la table rooms).
+    Un état "Occupée" posé à la main sans réservation associée n'est jamais
+    repris : seul un état que cette fonction a elle-même posé l'est (voir le
+    marqueur auto_synced dans la table rooms).
 
     Appelable aussi bien juste après l'ajout/modification/suppression
     d'une réservation que périodiquement (ex. à chaque rafraîchissement
     d'écran), pour rester correct même si la date change pendant que le
     programme reste ouvert (arrivée ou départ du jour)."""
     import db as _db
-    room = _db.get_room(room_no)
-    if room is None or room["is_staff"]:
+    room = room or _db.get_room(room_no)
+    if room is None or room["is_staff"] or room["status"] == "HS":
         return
     today = date.today()
     if short_stays is None:
-        short_stays = _db.list_short_stays()
+        # Les séjours terminés avant la dernière actualisation sont déjà traités.
+        short_stays = _db.list_short_stays(room_no=room_no, date_from=to_iso(_last_sync(today)))
     if long_stays is None:
-        long_stays = _db.list_long_stays(active_only=True)
+        long_stays = _db.list_long_stays()
 
-    current = _current_room_occupant(room_no, today, short_stays, long_stays)
     def apply(status, occupant):
         # Ne rien écrire si rien ne change, sinon "Mis à jour" afficherait
         # toujours la date du jour.
         if (room["status"], room["occupant"], room["auto_synced"]) != (status, occupant, 1):
             _db.update_room_status(room_no, status, occupant=occupant, comment=room["comment"], auto_synced=True)
 
-    if current:
-        occupant, arrival = current
+    status = room["status"]
+    auto_occupied = status == "Occupée" and room["auto_synced"]
+    present = _current_room_occupants(room_no, today, short_stays, long_stays)
+    if present:
+        occupant, arrival = present[0]
         if arrival == today:
-            if room["status"] == "Libre et sale":
+            if status == "Libre et sale":
                 return
-            left_today = any(
-                r["room_no"] == room_no and not is_cancelled(r) and parse_date(r["departure"]) == today
-                for r in short_stays
-            )
-            cleaned_today = parse_date((room["cleaned_at"] or "")[:10]) == today
-            if (room["status"] == "Occupée" and room["auto_synced"] and room["occupant"] != occupant
-                    and left_today and not cleaned_today):
+            if auto_occupied:
+                # L'occupant affiché a-t-il laissé la place à un autre ? S'il
+                # n'est noté que depuis aujourd'hui, c'est son nom qui a été corrigé.
+                previous = room["occupant"]
+                left_today = any(
+                    r["room_no"] == room_no and not is_cancelled(r) and r["client"] == previous
+                    and parse_date(r["departure"]) == today for r in short_stays
+                )
+                to_clean = (
+                    previous not in [who for who, _ in present]
+                    and parse_date((room["cleaned_at"] or "")[:10]) != today
+                    and (left_today or (parse_date((room["status_updated"] or "")[:10]) or today) < today)
+                )
+            else:
+                to_clean = status != "Occupée" and _uncleaned_departure(
+                    room, today, short_stays, long_stays, staying=occupant)
+            if to_clean:
                 apply("Libre et sale", None)
                 return
         apply("Occupée", occupant)
         return
 
-    if room["status"] == "Occupée" and room["auto_synced"]:
+    if auto_occupied:
         apply("Libre et sale", None)
         return
 
-    if room["status"] in ("Réservée", "Libre et propre"):
+    if status in ("Réservée", "Libre et propre", "Option"):
+        if _uncleaned_departure(room, today, short_stays, long_stays):
+            apply("Libre et sale", None)
+            return
+
+    if status in ("Réservée", "Libre et propre"):
         nxt = _next_room_reservation(room_no, today, short_stays, long_stays)
         if nxt:
             apply("Réservée", nxt)
-        elif room["status"] == "Réservée" and room["auto_synced"]:
+        elif status == "Réservée" and room["auto_synced"]:
             apply("Libre et propre", None)
 
 
@@ -437,12 +496,78 @@ def sync_all_rooms_occupancy():
     """Variante groupée de sync_room_occupancy, pour tous les logements
     (utilisée à chaque rafraîchissement d'écran)."""
     import db as _db
+    today = date.today().isoformat()
     sync_staff_rooms()
-    rooms = _db.list_rooms()
-    short_stays = _db.list_short_stays()
-    long_stays = _db.list_long_stays(active_only=True)
-    for r in rooms:
-        sync_room_occupancy(r["room_no"], short_stays=short_stays, long_stays=long_stays)
+    _db.close_departed_long_stays(today)
+    by_room = {}
+    for kind, rows in enumerate((
+            _db.list_short_stays(date_from=to_iso(_last_sync(date.today()))), _db.list_long_stays())):
+        for r in rows:
+            by_room.setdefault(r["room_no"], ([], []))[kind].append(r)
+    for r in _db.list_rooms():
+        short_stays, long_stays = by_room.get(r["room_no"], ([], []))
+        sync_room_occupancy(r["room_no"], short_stays=short_stays, long_stays=long_stays, room=r)
+    if _db.get_setting("rooms_synced_on") != today:
+        _db.set_setting("rooms_synced_on", today)
+
+
+def _short_date(iso):
+    """30/12, avec l'année seulement si elle prêterait à confusion."""
+    d = parse_date(iso)
+    return d.strftime("%d/%m" if abs((d - date.today()).days) < 180 else "%d/%m/%Y")
+
+
+def rooms_availability(arrival, departure=None, exclude_short=None, exclude_long=None):
+    """Disponibilité de chaque logement sur [arrival, departure) (dates ISO ;
+    sans départ : sans limite). {n°: (niveau, texte, détail)}, le niveau étant
+    "free", "warn" (possible, mais à vérifier) ou "taken"."""
+    import db as _db
+    end = departure or "9999-12-31"
+    today = date.today().isoformat()
+    now = arrival <= today < end
+    taken = {}
+    for r in _db.list_short_stays(date_from=arrival, date_to=end):
+        if r["id"] != exclude_short and r["departure"] > arrival and r["arrival"] < end:
+            taken.setdefault(r["room_no"], []).append((r["arrival"], r["departure"], r["client"]))
+    for r in _db.list_long_stays(active_only=True):
+        a = r["arrival"] or ""
+        if r["id"] != exclude_long and a < end and (not r["departure"] or r["departure"] > arrival):
+            taken.setdefault(r["room_no"], []).append((a, r["departure"], r["occupant"]))
+    result = {}
+    for room in _db.list_rooms():
+        no, status = room["room_no"], room["status"]
+        if no in taken:
+            a, dep, who = min(taken[no], key=lambda t: t[0])
+            # Dates d'abord : le nom peut être coupé sur le plan des étages.
+            if a <= today:
+                when = f"jusqu'au {_short_date(dep)}" if dep else "long séjour"
+            else:
+                when = f"{_short_date(a)} au {_short_date(dep)}" if dep else f"long séjour dès le {_short_date(a)}"
+            detail = f"{when} — {who}"
+            result[no] = ("taken", "Occupée" if a <= today else "Réservée", detail)
+        elif status == "HS":
+            result[no] = ("warn", "Hors service", room["comment"] or "à remettre en service avant l'arrivée")
+        elif now and status == "Occupée" and not room["auto_synced"]:
+            result[no] = ("warn", "Occupée", (room["occupant"] or "sans réservation") + " — état mis à la main")
+        elif status == "Option" or (status == "Réservée" and not room["auto_synced"]):
+            result[no] = ("warn", status, room["occupant"] or "état mis à la main")
+        else:
+            result[no] = ("free", "Disponible",
+                          "ménage à faire" if status == "Libre et sale" and now else "")
+    return result
+
+
+def long_stay_expected_end(row):
+    """Fin prévue d'une convention (date de fin, sinon arrivée + durée), ou
+    None. Simple repère : beaucoup de conventions se prolongent, seule la date
+    de départ réel libère le logement."""
+    end = parse_date(row["end_date"])
+    arrival = parse_date(row["arrival"])
+    if end or not (arrival and row["duration_months"]):
+        return end
+    months = arrival.year * 12 + arrival.month - 1 + int(row["duration_months"])
+    year, month = divmod(months, 12)
+    return date(year, month + 1, min(arrival.day, calendar.monthrange(year, month + 1)[1]))
 
 
 def occupancy_snapshot(rooms=None):

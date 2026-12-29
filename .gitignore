@@ -7,3 +7,5 @@ arcantis.db
 *.db
 Sauvegardes/
 erreur.log
+
+arcantis.lock

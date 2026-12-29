@@ -7,6 +7,7 @@ Application de gestion hôtelière locale : courts séjours, longs séjours,
 import os
 import sys
 import tkinter as tk
+from datetime import datetime
 from tkinter import ttk, filedialog
 
 try:
@@ -14,6 +15,7 @@ try:
 except ImportError:  # pragma: no cover - dégradation gracieuse si non installé
     sv_ttk = None
 
+import calculations as calc
 import db
 import importer
 import ui_common as uc
@@ -56,9 +58,20 @@ class App(tk.Tk):
                 pass
         self._apply_style(style)
 
+        if not db.lock_single_instance():
+            self.withdraw()
+            uc.warn(
+                "Déjà ouvert",
+                f"{db.APP_NAME} est déjà ouvert : cherchez sa fenêtre dans la barre des tâches.\n\n"
+                "S'il n'y apparaît pas, attendez quelques secondes puis réessayez.",
+            )
+            self.destroy()
+            sys.exit(0)
+
         try:
             first_time = db.init_db()
             db.maybe_auto_backup()
+            db.external_backup()
             db.roll_year_if_needed()
         except Exception as exc:  # noqa: BLE001
             uc.error(
@@ -105,8 +118,49 @@ class App(tk.Tk):
 
         self.notebook.bind("<<NotebookTabChanged>>", lambda e: self.refresh_current_tab())
 
+        self._clock = self._clock_stamp()
+        self.after(60_000, self._watch_clock)
+        self.after(600_000, self._retry_external_backup)
+        self.protocol("WM_DELETE_WINDOW", self._quit)
+
         if first_time:
             self.after(300, self._offer_first_import)
+
+    @staticmethod
+    def _clock_stamp():
+        now = datetime.now()
+        return now.date(), now.hour >= calc.STAFF_WAKE_HOUR
+
+    def _watch_clock(self):
+        """Programme laissé ouvert : à minuit (arrivées et départs) et à 6 h
+        (chambre du personnel), les états se mettent à jour sans rien toucher."""
+        self.after(60_000, self._watch_clock)
+        stamp = self._clock_stamp()
+        if stamp == self._clock:
+            return
+        old_day, self._clock = self._clock[0], stamp
+        if old_day != stamp[0]:
+            db.maybe_auto_backup()
+            db.external_backup()
+            db.roll_year_if_needed()
+            self._refresh_chrome()
+        field = self.dashboard.date_field
+        if field.get_iso() == old_day.isoformat():
+            field.set_iso(stamp[0].isoformat())
+        self.dashboard.refresh()
+        self.rooms.refresh()
+
+    def _retry_external_backup(self):
+        """Clé branchée après l'ouverture : la copie du jour se fait alors."""
+        self.after(600_000, self._retry_external_backup)
+        if db.get_setting("last_external_backup", "")[:10] != datetime.now().strftime("%Y-%m-%d"):
+            db.external_backup()
+            self._refresh_chrome()
+
+    def _quit(self):
+        """À la fermeture, la copie hors du PC reçoit le travail de la journée."""
+        db.external_backup()
+        self.destroy()
 
     def _apply_style(self, style):
         """Ajustements par-dessus le thème sv-ttk : Treeview, cartes, titres."""
@@ -128,6 +182,8 @@ class App(tk.Tk):
         self.footer.pack(fill="x", side="bottom")
         self.footer_hotel_label = ttk.Label(self.footer, text="", style="Footer.TLabel")
         self.footer_hotel_label.pack(side="left", padx=12, pady=4)
+        self.footer_backup_label = ttk.Label(self.footer, text="", style="Footer.TLabel")
+        self.footer_backup_label.pack(side="left", padx=12, pady=4)
         ttk.Label(self.footer, text=uc.APP_CREDIT, style="Footer.TLabel").pack(side="right", padx=12, pady=4)
         self._refresh_chrome()
 
@@ -137,6 +193,8 @@ class App(tk.Tk):
         hotel_name = db.get_setting("hotel_name", db.APP_NAME)
         self.title(f"{db.APP_NAME} - {hotel_name}")
         self.footer_hotel_label.configure(text=hotel_name)
+        message, problem = db.backup_status()
+        self.footer_backup_label.configure(text=message, foreground="#FCD34D" if problem else "#E2E8F0")
 
     def _build_menu(self):
         menubar = tk.Menu(self)
@@ -144,7 +202,7 @@ class App(tk.Tk):
         file_menu.add_command(label="Importer depuis Excel...", command=self._import_dialog)
         file_menu.add_command(label="Exporter un rapport...", command=self._export_dialog)
         file_menu.add_separator()
-        file_menu.add_command(label="Quitter", command=self.destroy)
+        file_menu.add_command(label="Quitter", command=self._quit)
         menubar.add_cascade(label="Fichier", menu=file_menu)
 
         help_menu = tk.Menu(menubar, tearoff=0)
@@ -196,10 +254,11 @@ class App(tk.Tk):
             current.refresh()
 
     def refresh_all(self):
+        """Après un enregistrement. Seul l'onglet affiché est redessiné : les
+        autres se mettent à jour quand on les ouvre (NotebookTabChanged)."""
         self._refresh_chrome()
-        for frame in (self.dashboard, self.rooms, self.short_stays, self.long_stays):
-            frame.refresh()
-        self.recaps.refresh()
+        calc.sync_all_rooms_occupancy()
+        self.refresh_current_tab()
 
 
 def main():

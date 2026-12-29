@@ -69,11 +69,9 @@ def export_tourist_tax_declaration(path, year):
     story.append(header)
     story.append(Spacer(1, 12 * mm))
 
-    short_stays = db.list_short_stays()
     rows = [["Mois", "Nuitées taxables*", "Taxe due", "Taxe encaissée"]]
     totals = {"nights": 0, "tax_due": 0.0, "tax_collected": 0.0}
-    for m in range(1, 13):
-        r = calc.monthly_recap(year, m, short_stays)
+    for m, r in enumerate(calc.yearly_recap(year), start=1):
         totals["nights"] += r["taxable_nights"]
         totals["tax_due"] += r["tax_due"]
         totals["tax_collected"] += r["tax_collected"]

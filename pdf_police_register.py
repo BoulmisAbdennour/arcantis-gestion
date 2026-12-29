@@ -5,7 +5,7 @@ CESEDA pour les établissements d'hébergement touristique)."""
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.units import mm
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_RIGHT
 
@@ -65,15 +65,22 @@ def export_police_register(path, date_from, date_to):
     if len(table_rows) == 1:
         table_rows.append(["—", "—", "—", "Aucune réservation sur cette période", "", "", ""])
 
-    table = Table(table_rows, colWidths=[24 * mm, 24 * mm, 18 * mm, 55 * mm, 40 * mm, 32 * mm, 44 * mm], repeatRows=1)
-    table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), HEADER_BG), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("FONTSIZE", (0, 0), (-1, -1), 8.5),
-        ("GRID", (0, 0), (-1, -1), 0.3, BORDER), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor(uc.COLOR_BG)]),
-    ]))
-    story.append(table)
+    # Un tableau par page : bien plus rapide qu'un seul très long tableau.
+    head, body, start, size = table_rows[0], table_rows[1:], 0, 16
+    while start < len(body):
+        table = Table([head] + body[start:start + size],
+                      colWidths=[24 * mm, 24 * mm, 18 * mm, 55 * mm, 40 * mm, 32 * mm, 44 * mm])
+        table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), HEADER_BG), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+            ("GRID", (0, 0), (-1, -1), 0.3, BORDER), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor(uc.COLOR_BG)]),
+        ]))
+        if start:
+            story.append(PageBreak())
+        story.append(table)
+        start, size = start + size, 23
     story.append(Spacer(1, 8 * mm))
     story.append(Paragraph(
         "Nationalité, date de naissance et n° de pièce d'identité ne sont imprimés que lorsqu'ils ont été "

@@ -57,7 +57,7 @@ class HandoverFrame(tk.Frame):
         body.pack(fill="both", expand=True, padx=14, pady=(0, 10))
 
         columns = ("when", "author", "text")
-        self.tree = ttk.Treeview(body, columns=columns, show="headings", height=6, selectmode="browse")
+        self.tree = ttk.Treeview(body, columns=columns, show="headings", height=3, selectmode="browse")
         self.tree.heading("when", text="Quand")
         self.tree.heading("author", text="Qui")
         self.tree.heading("text", text="Note")

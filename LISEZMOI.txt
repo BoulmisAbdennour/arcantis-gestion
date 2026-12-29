@@ -16,7 +16,8 @@ que ce soit d'autre) et qui remplace les classeurs Excel pour :
     taxe de sejour, annulations)
   - le suivi des longs sejours (conventions, loyers, paiements
     mensuels)
-  - l'etat des 42 logements (libre / occupe / hors service...)
+  - l'etat des logements (libre / occupe / hors service...) :
+    42 aux etages 5 a 7, jusqu'a 138 avec les etages 1 a 4
   - les recapitulatifs journaliers et mensuels
   - la facturation client (facture PDF au format francais,
     a imprimer ou a envoyer par email)
@@ -74,7 +75,7 @@ PREMIERE INSTALLATION (NOUVEAU PC UNIQUEMENT)
    "arcantis.db" dans le MEME dossier sur l'ordinateur de la
    reception (par exemple "C:\Arcantis\"). Le fichier
    "arcantis.db" contient deja toutes les donnees reelles de la
-   residence (les 42 logements, l'etat de chaque chambre, les
+   residence (les logements, l'etat de chaque chambre, les
    29 reservations courts sejours et les 22 conventions longs
    sejours deja enregistrees au moment de la livraison) : il
    n'y a donc RIEN a reimporter, le programme est utilisable
@@ -98,30 +99,54 @@ Le programme est organise en onglets en haut de la fenetre :
     en haut, le "Cahier de liaison" partage entre receptionnistes
     (voir "CAHIER DE LIAISON" plus bas).
 
-  - Chambres : liste des 42 logements, couleur selon le statut
+  - Chambres : liste des logements, couleur selon le statut
     (libre et propre, libre et sale, occupee, reservee, option,
     hors service). Double-cliquer une ligne pour modifier le
     statut, le client ou ajouter un commentaire.
 
-  - Chambres : le bouton "Liste de menage..." imprime ou
-    enregistre un PDF ne listant que les logements "Libre et sale", avec en
-    rouge les chambres ou un client arrive le jour meme (a
-    nettoyer en priorite) - a donner directement a la femme de
-    menage. La chambre du personnel y figure toujours.
+  - Chambres : "Plan des etages..." montre les chambres etage par
+    etage, avec leur etat. Double-cliquer pour ouvrir une fiche.
+
+  - Chambres : "Menage..." sert deux fois par jour.
+    1. Imprimer la feuille de la femme de chambre : cases a cocher
+       (draps, salle de bain, sol, termine), remarques, signature.
+       Les chambres ou un client arrive le jour meme sont en
+       premier, en rouge. Options : etages, recouches (chambres
+       occupees), une feuille signee par etage.
+    2. Au retour de la feuille, cocher les chambres faites puis
+       "Menage fait" : elles passent en "Libre et propre".
+
+  - Chambres : l'etat suit les reservations tout seul. Le jour du
+    depart, le logement passe en "Libre et sale" (des minuit, pour
+    figurer sur la liste de menage du matin), meme si le programme
+    etait ferme. Apres le menage, mettez "Libre et propre". Client
+    parti plus tot ou plus tard : modifiez la date de depart dans
+    sa reservation. "HS" et "Occupee" mis a la main sans
+    reservation ne changent jamais seuls.
+
+  - Longs sejours : remplissez "Depart (si connu)" quand le
+    locataire annonce son depart. Ce jour-la, la convention se
+    termine et le logement passe en "Libre et sale". Sans cette
+    date, il reste occupe ; "A verifier" signale une convention
+    dont la duree prevue est depassee.
 
   - Chambre du personnel (322) : affichee a part, au-dessus de la
     liste. "Quelqu'un y dort..." note qui y passe la nuit, "A
     nettoyer" et "Menage fait" mettent a jour sa situation. Le
     lendemain a 6 h, elle passe seule en "a nettoyer". Elle n'est
-    jamais louee et ne compte pas dans les 42 logements.
+    jamais louee et ne compte pas dans les logements en vente.
 
   - Courts sejours : le jour en cours est toujours en haut de la
     liste (arrivees, departs, clients presents), puis les sejours a
     venir, les sejours passes et les annules. "Veille" et
     "Lendemain" changent de jour, "Aujourd'hui" revient au jour
-    meme. Bouton "Nouvelle"
+    meme, "Aller au" ouvre une date. "Afficher plus" charge la
+    suite d'une longue liste. "Afficher" > "A encaisser" montre
+    les sejours commences pas entierement regles. Bouton "Nouvelle"
     pour ajouter une reservation (arrivee, depart, chambre,
-    client, canal, prix). Le montant de la taxe de sejour et le
+    client, canal, prix). A cote de "Logement", "Choisir..." ouvre
+    le plan des etages : vert = disponible sur ces dates, orange =
+    a verifier, rouge = deja pris. Le montant de la taxe de sejour et le
     solde restant a encaisser se calculent automatiquement.
     Pour Booking et les autres plateformes, saisir directement la
     somme recue dans "OU montant total recu". Si un client telephone/email correspond a
@@ -144,6 +169,19 @@ Le programme est organise en onglets en haut de la fenetre :
     coordonnees de facturation, grille tarifaire, utilisateurs,
     journal d'activite, et les outils d'import / export (voir
     plus bas pour chacun).
+
+
+OUVRIR UN ETAGE APRES TRAVAUX
+-----------------------------
+Les 96 chambres des etages 1 a 4 sont deja connues du programme.
+Quand les travaux d'un etage sont finis : "Chambres" > "Etages en
+travaux...", choisir l'etage, decocher les chambres pas encore
+pretes, verifier le type (Studio ou 2 pieces), puis "Ouvrir ...
+chambre(s) a la vente". Elles sont reservables tout de suite.
+
+"Remettre en travaux..." les retire, sauf si un client y est
+present ou attendu. La 322 reste la chambre du personnel : pour la
+louer, decocher "Chambre du personnel" dans sa fiche.
 
 
 SEJOURS ACCORDES PAR LA DIRECTION
@@ -284,7 +322,7 @@ premier.
 
 SAUVEGARDE
 ----------
-Dans l'onglet "Parametres" > "Import / Export", le bouton
+Dans l'onglet "Parametres" > "Sauvegarde", le bouton
 "Enregistrer une copie de sauvegarde..." permet de copier le
 fichier de donnees (arcantis.db) a un autre endroit (une cle
 USB, un autre dossier...). Il est conseille de le faire
@@ -294,17 +332,27 @@ perdre les donnees meme en cas de panne de l'ordinateur.
 En plus de cette sauvegarde manuelle, le programme cree
 automatiquement une copie de la base au premier lancement de
 chaque jour, dans un dossier "Sauvegardes" a cote du programme
-(modifiable dans "Parametres" > "Import / Export"). Les 30 copies
+(modifiable dans "Parametres" > "Sauvegarde"). Les 30 copies
 les plus recentes sont conservees automatiquement.
 
-Pour revenir a une sauvegarde : "Parametres" > "Import / Export" >
+IMPORTANT - copie hors du PC : ces copies sont sur le meme PC et
+seraient perdues avec lui. Dans "Parametres" > "Sauvegarde",
+choisissez une cle USB ou un autre disque : le programme y fait une
+copie a l'ouverture et a la fermeture, et garde les 30 derniers
+jours. Le bandeau du bas indique la derniere copie, en jaune si la
+cle n'est pas branchee.
+
+Le programme ne peut etre ouvert qu'une fois a la fois. Le petit
+fichier "arcantis.lock" a cote de la base est normal.
+
+Pour revenir a une sauvegarde : "Parametres" > "Sauvegarde" >
 "Restaurer une sauvegarde...". Les donnees actuelles sont d'abord
 copiees dans "Sauvegardes" (fichier "AVANT-RESTAURATION_...db").
 
 
 IMPRIMER SANS ENREGISTRER
 --------------------------
-Les rapports, la liste de menage, le registre de police, la
+Les rapports, la feuille de menage, le registre de police, la
 declaration de taxe de sejour, les factures et les attestations ont
 un bouton "Imprimer" : le document part a l'imprimante par defaut.
 Si le lecteur PDF du PC ne sait pas imprimer tout seul, le document

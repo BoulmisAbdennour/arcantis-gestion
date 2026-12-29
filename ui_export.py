@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog
 from datetime import date, datetime
 
+import db
 import exporter
 import pdf_exporter
 import ui_common as uc
@@ -52,7 +53,7 @@ class ExportOptionsDialog(tk.Toplevel):
         uc.section_title(outer, "Période (courts séjours)").pack(anchor="w")
         period_fr = ttk.Frame(outer)
         period_fr.pack(anchor="w", pady=(6, 14))
-        self.period_var = tk.StringVar(value="all")
+        self.period_var = tk.StringVar(value="month")
         ttk.Radiobutton(period_fr, text="Toute la base", variable=self.period_var,
                         value="all", command=self._toggle_custom).pack(anchor="w")
         ttk.Radiobutton(period_fr, text="Mois en cours", variable=self.period_var,
@@ -99,6 +100,16 @@ class ExportOptionsDialog(tk.Toplevel):
             return False
         return self.date_from.get_iso(), self.date_to.get_iso()
 
+    def _too_long(self, sections, date_range):
+        """Un PDF de plusieurs centaines de pages : confirmer d'abord."""
+        n = db.count_short_stays(*date_range) if "short_stays" in sections else 0
+        pages = n // pdf_exporter.ROWS_PER_PAGE
+        return pages > 100 and not uc.confirm(
+            "Rapport très long",
+            f"Cette période contient {n} réservations, soit environ {pages} pages. La création peut prendre "
+            "plusieurs minutes.\n\nPour un long historique, le classeur Excel est plus pratique. Continuer ?",
+        )
+
     def _print(self):
         """Impression directe du rapport PDF, quel que soit le format coché."""
         sections = {code for code, var in self.section_vars.items() if var.get()}
@@ -106,7 +117,7 @@ class ExportOptionsDialog(tk.Toplevel):
             uc.warn("Export", "Sélectionnez au moins un contenu à inclure.")
             return
         date_range = self._date_range()
-        if date_range is False:
+        if date_range is False or self._too_long(sections, date_range):
             return
         if uc.print_pdf("Impression du rapport", lambda path: pdf_exporter.export_pdf(
                 path, sections=sections, date_from=date_range[0], date_to=date_range[1])):
@@ -122,6 +133,8 @@ class ExportOptionsDialog(tk.Toplevel):
             return
         date_from, date_to = date_range
         fmt = self.format_var.get()
+        if fmt != "xlsx" and self._too_long(sections, date_range):
+            return
 
         stamp = datetime.now().strftime("%Y-%m-%d")
         created = []
